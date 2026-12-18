@@ -31,9 +31,9 @@ Architecture (matches the approved plan):
 One bad session must not break the run. Provider errors are caught
 per-session, logged with the session id, counted in the `failed`
 stat, and written to the failure ledger so the same content stops
-consuming the per-run budget after FAILURE_MAX_ATTEMPTS tries. A truly broken provider (no auth) raises ProviderNotAvailable
-before the loop starts so the user sees the fix-it text once, not 388
-times.
+consuming the per-run budget after FAILURE_MAX_ATTEMPTS tries. A truly broken provider (no auth)
+raises ProviderNotAvailable before the loop starts so the user sees the
+fix-it text once, not 388 times.
 """
 from __future__ import annotations
 
@@ -195,6 +195,10 @@ Rules:
   - salience: max of input saliences (the session is as important as its most-important moment).
 Return JSON only — same required keys."""
 
+# Stripped digest prompts, for is_self_transcript's prefix match.
+_SELF_PROMPTS = tuple(p.strip() for p in (SYSTEM_PROMPT, CHUNK_SYSTEM_PROMPT,
+                                          MERGE_SYSTEM_PROMPT))
+
 
 # ---------------------------------------------------------------------------
 # Walking sessions
@@ -228,13 +232,9 @@ def iter_codex_sessions(
 ) -> Iterator[NormalizedSession]:
     """Yield NormalizedSession for every rollout-*.jsonl under
     `codex_root/sessions/`. Returns nothing if `codex_root` is missing."""
-    sessions_dir = codex_root / "sessions"
-    if not sessions_dir.is_dir():
-        # Allow caller to pass either the parent or `sessions` directly.
-        if codex_root.name == "sessions" and codex_root.is_dir():
-            sessions_dir = codex_root
-        else:
-            return
+    sessions_dir = _codex_sessions_dir(codex_root)
+    if sessions_dir is None:
+        return
     for path in sorted(sessions_dir.rglob("rollout-*.jsonl")):
         try:
             ns = normalize_codex_session(path)
@@ -242,8 +242,6 @@ def iter_codex_sessions(
             continue
         if ns is None:
             continue
-        # Carry the on-disk file path for sidecar SHA computation.
-        ns.__dict__["_source_path"] = path
         yield ns
 
 
@@ -272,10 +270,6 @@ def iter_omp_sessions(
                 continue
             if ns is None:
                 continue
-            # OMP file names are "<timestamp>_<uuid>.jsonl", not
-            # "<sid>.jsonl", so the path can't be reconstructed from
-            # slug + session_id — stash it like iter_codex_sessions.
-            ns.__dict__["_source_path"] = jsonl
             yield ns
     if unparseable:
         log(f"iter_omp_sessions: {unparseable} OMP session file(s) failed to parse under {omp_root}")
@@ -307,21 +301,20 @@ def _codex_sessions_dir(codex_root: Path) -> Path | None:
 def _raw_candidates(projects_root: Path | None, codex_root: Path | None,
                     omp_root: Path | None) -> Iterator[tuple[str, Path,
                                                              str | None]]:
-    if projects_root is not None and Path(projects_root).is_dir():
-        for slug_dir in Path(projects_root).iterdir():
-            if slug_dir.is_dir():
-                for jsonl in slug_dir.glob("*.jsonl"):
-                    yield "claude", jsonl, slug_dir.name
+    def slug_dirs(source: str, root: Path | None):
+        if root is not None and Path(root).is_dir():
+            for slug_dir in Path(root).iterdir():
+                if slug_dir.is_dir():
+                    for jsonl in slug_dir.glob("*.jsonl"):
+                        yield source, jsonl, slug_dir.name
+
+    yield from slug_dirs("claude", projects_root)
     if codex_root is not None:
         sessions_dir = _codex_sessions_dir(Path(codex_root))
         if sessions_dir is not None:
             for path in sessions_dir.rglob("rollout-*.jsonl"):
                 yield "codex", path, None
-    if omp_root is not None and Path(omp_root).is_dir():
-        for slug_dir in Path(omp_root).iterdir():
-            if slug_dir.is_dir():
-                for jsonl in slug_dir.glob("*.jsonl"):
-                    yield "omp", jsonl, slug_dir.name
+    yield from slug_dirs("omp", omp_root)
 
 
 def list_session_candidates(
@@ -360,14 +353,10 @@ def _parse_candidate(c: SessionCandidate) -> NormalizedSession | None:
     """Normalize one candidate. Raises on unparseable input; returns
     None for a file with no conversational turns."""
     if c.source == "claude":
-        ns = normalize_claude_session(c.path, project_slug=c.project_slug)
-    elif c.source == "codex":
-        ns = normalize_codex_session(c.path)
-    else:
-        ns = normalize_omp_session(c.path, project_slug=c.project_slug)
-    if ns is not None:
-        ns.__dict__["_source_path"] = c.path
-    return ns
+        return normalize_claude_session(c.path, project_slug=c.project_slug)
+    if c.source == "codex":
+        return normalize_codex_session(c.path)
+    return normalize_omp_session(c.path, project_slug=c.project_slug)
 
 
 def is_self_transcript(ns: NormalizedSession) -> bool:
@@ -377,14 +366,12 @@ def is_self_transcript(ns: NormalizedSession) -> bool:
     `SYSTEM:\\n<system>\\n\\nUSER:\\n<prompt>` on stdin, so an optional
     leading `SYSTEM:` marker is stripped before comparing."""
     for m in ns.messages:
-        if getattr(m, "role", None) != "user":
+        if m.role != "user":
             continue
-        text = (getattr(m, "text", "") or "").lstrip()
+        text = (m.text or "").lstrip()
         if text.startswith("SYSTEM:"):
             text = text[len("SYSTEM:"):].lstrip()
-        return any(text.startswith(p.strip())
-                   for p in (SYSTEM_PROMPT, CHUNK_SYSTEM_PROMPT,
-                             MERGE_SYSTEM_PROMPT))
+        return text.startswith(_SELF_PROMPTS)
     return False
 
 
@@ -396,15 +383,13 @@ def _sidecar_path(brain_root: Path) -> Path:
     return brain_root / "memory" / "episodic" / "digests" / "_imported.jsonl"
 
 
-def _load_sidecar(brain_root: Path) -> dict[str, str]:
-    """Return {session_id: content_sha256}. Tolerates partial/missing
-    files."""
-    out: dict[str, str] = {}
-    sp = _sidecar_path(brain_root)
-    if not sp.is_file():
-        return out
+def _iter_jsonl_rows(path: Path) -> Iterator[dict]:
+    """Yield each decoded JSON row of `path`. Tolerates a missing file,
+    blank lines, bad JSON, and read errors (iteration just ends)."""
+    if not path.is_file():
+        return
     try:
-        for line in sp.read_text().splitlines():
+        for line in path.read_text().splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -412,21 +397,32 @@ def _load_sidecar(brain_root: Path) -> dict[str, str]:
                 e = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            sid = e.get("session_id")
-            sha = e.get("content_sha256")
-            if isinstance(sid, str) and isinstance(sha, str):
-                # Last write wins (per-session sidecar update).
-                out[sid] = sha
+            yield e
     except OSError:
         pass
+
+
+def _append_jsonl(path: Path, entry: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def _load_sidecar(brain_root: Path) -> dict[str, str]:
+    """Return {session_id: content_sha256}. Tolerates partial/missing
+    files."""
+    out: dict[str, str] = {}
+    for e in _iter_jsonl_rows(_sidecar_path(brain_root)):
+        sid = e.get("session_id")
+        sha = e.get("content_sha256")
+        if isinstance(sid, str) and isinstance(sha, str):
+            # Last write wins (per-session sidecar update).
+            out[sid] = sha
     return out
 
 
 def _append_sidecar(brain_root: Path, entry: dict) -> None:
-    sp = _sidecar_path(brain_root)
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    with open(sp, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    _append_jsonl(_sidecar_path(brain_root), entry)
 
 
 # ---------------------------------------------------------------------------
@@ -443,35 +439,19 @@ def _load_failures(brain_root: Path) -> dict[str, tuple[str, int]]:
     The success sidecar loader never reads this file, so a failure row
     can never mark a session as digested."""
     out: dict[str, tuple[str, int]] = {}
-    fp = _failed_path(brain_root)
-    if not fp.is_file():
-        return out
-    try:
-        for line in fp.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            sid = e.get("session_id")
-            sha = e.get("content_sha256")
-            attempts = e.get("attempts")
-            if (isinstance(sid, str) and isinstance(sha, str)
-                    and isinstance(attempts, int)
-                    and not isinstance(attempts, bool)):
-                out[sid] = (sha, attempts)
-    except OSError:
-        pass
+    for e in _iter_jsonl_rows(_failed_path(brain_root)):
+        sid = e.get("session_id")
+        sha = e.get("content_sha256")
+        attempts = e.get("attempts")
+        if (isinstance(sid, str) and isinstance(sha, str)
+                and isinstance(attempts, int)
+                and not isinstance(attempts, bool)):
+            out[sid] = (sha, attempts)
     return out
 
 
 def _append_failure(brain_root: Path, entry: dict) -> None:
-    fp = _failed_path(brain_root)
-    fp.parent.mkdir(parents=True, exist_ok=True)
-    with open(fp, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    _append_jsonl(_failed_path(brain_root), entry)
 
 
 def _short_error(e: BaseException, *, with_type: bool) -> str:
@@ -772,8 +752,7 @@ def backfill(
 
         # Re-read sidecar + ledger AFTER acquiring the lock so a
         # freshly-finished backfill in the other process is reflected.
-        seen = _load_sidecar(brain_root)
-        digested_shas = set(seen.values())
+        digested_shas = set(_load_sidecar(brain_root).values())
         failures = _load_failures(brain_root)
         unparseable = 0
 
@@ -822,9 +801,6 @@ def backfill(
                 stats["headless_skipped"] += 1
                 return
             stats["discovered"] += 1
-            if sha_before and seen.get(ns.session_id) == sha_before:
-                stats["skipped_idempotent"] += 1
-                return
             prev = failures.get(ns.session_id)
             if (prev is not None and prev[0] == sha_before
                     and prev[1] >= FAILURE_MAX_ATTEMPTS):
@@ -907,7 +883,6 @@ def backfill(
                 # (idempotent waste, not data loss). Log + continue.
                 log(f"[{ns.source}] {ns.session_id} SIDECAR APPEND FAIL "
                     f"{type(e).__name__}: {e}")
-            seen[ns.session_id] = sha_before
             digested_shas.add(sha_before)
             stats["digests_written"] += 1
             title = digest.get("title", "")[:60]

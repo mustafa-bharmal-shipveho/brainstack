@@ -65,6 +65,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from runtime.adapters.claude_code import auto_recall  # noqa: E402
+from runtime.adapters.claude_code.config import RERANK_POLICIES as _CONFIG_RERANK_POLICIES  # noqa: E402
 from runtime.adapters.claude_code.config import RuntimeConfig  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -79,7 +80,7 @@ CASE_FIELDS = ("id", "query", "query_shape", "gold_paths", "gold_confidence",
 GOLD_EXISTED_FAIL_AT = 2
 SHAPE_MAX_NET_LOSS = 1
 
-RERANK_POLICIES = ("off", "shape", "all")
+RERANK_POLICIES = (*_CONFIG_RERANK_POLICIES, "all")
 DEFAULT_RANK_DEPTH = 50
 # Holdout is 1 in HOLDOUT_MOD cases, chosen by a hash of the case id.
 HOLDOUT_MOD = 5
@@ -365,11 +366,7 @@ def _check_policy(policy: str) -> None:
 
 def rerank_for(prompt: str, policy: str) -> bool:
     _check_policy(policy)
-    if policy == "off":
-        return False
-    if policy == "all":
-        return True
-    return bool(is_rerank_shaped(prompt))
+    return policy == "all" or auto_recall.rerank_for_prompt(prompt, policy)
 
 
 class _CaseRetriever:

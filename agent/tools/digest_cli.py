@@ -276,12 +276,11 @@ def _write_digest_status(brain_root: Path, stats: dict) -> None:
             prev = loaded
     except (OSError, ValueError):
         pass
-    prev_runs = prev.get("consecutive_failed_runs", 0)
-    if isinstance(prev_runs, bool) or not isinstance(prev_runs, int):
-        prev_runs = 0
-    prev_pending = prev.get("pending")
-    if isinstance(prev_pending, bool) or not isinstance(prev_pending, int):
-        prev_pending = None
+    def _as_int(v, default):
+        return v if isinstance(v, int) and not isinstance(v, bool) else default
+
+    prev_runs = _as_int(prev.get("consecutive_failed_runs", 0), 0)
+    prev_pending = _as_int(prev.get("pending"), None)
     failed = int(stats.get("failed", 0))
     written = int(stats.get("digests_written", 0))
     failed_run = failed > 0 and written == 0
