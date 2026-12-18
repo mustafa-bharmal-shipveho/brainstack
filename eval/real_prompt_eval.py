@@ -353,33 +353,9 @@ def effective_config(cfg: RuntimeConfig) -> dict[str, Any]:
 # rerank policy (KTD10)
 # ---------------------------------------------------------------------------
 
-_SHAPE_MAX_CHARS = 300
-_ID_TOKEN_RE = re.compile(
-    r"\b[A-Za-z]+_[A-Za-z0-9]*\d[A-Za-z0-9]*\b"          # PKG_01ABC, ASSET_9
-    r"|\b[A-Z]{2,}-\d{3,}\b"                               # NOC-20260917
-    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
-    r"|\b[0-9a-f]{12,}\b",
-    re.I,
-)
-
-
-def is_rerank_shaped(prompt: str) -> bool:
-    """The eval's own KTD10 classifier: under 300 chars, no ID token, no
-    URL, no pasted block. Used when auto_recall has no classifier yet."""
-    p = prompt.strip()
-    if len(p) >= _SHAPE_MAX_CHARS:
-        return False
-    if _URL_RE.search(p) or _ID_TOKEN_RE.search(p):
-        return False
-    return "```" not in p and p.count("\n") < 2
-
-
-def _shape_fn():
-    for name in ("is_rerank_shaped", "rerank_shaped", "prompt_is_rerank_shaped"):
-        fn = getattr(auto_recall, name, None)
-        if callable(fn):
-            return fn
-    return is_rerank_shaped
+# One classifier: the hook's own (auto_recall.is_rerank_shaped), so the eval
+# scores exactly the shape rule that ships.
+is_rerank_shaped = auto_recall.is_rerank_shaped
 
 
 def _check_policy(policy: str) -> None:
@@ -393,7 +369,7 @@ def rerank_for(prompt: str, policy: str) -> bool:
         return False
     if policy == "all":
         return True
-    return bool(_shape_fn()(prompt))
+    return bool(is_rerank_shaped(prompt))
 
 
 class _CaseRetriever:

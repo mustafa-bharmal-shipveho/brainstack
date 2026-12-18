@@ -202,6 +202,41 @@ The operational tradeoff is latency versus context quality:
 - Scores are retrieval similarity, not factual accuracy.
 - Lower-score hits should be treated as context, not authority.
 
+### Injection policy, exclusions, and rerank policy
+
+Every fire runs the same order: normalize the results, drop never-inject
+paths, collapse brain/imports copies, apply the `auto_recall_min_score`
+floor and the `auto_recall_min_rerank` gate, apply the injection policy,
+then the per-session dedup store.
+
+- **Never-inject paths.** `**/MEMORY.md`, `**/.trash/**`, and
+  `**/semantic/claims/**` are dropped before any gate, so they never take a
+  slot from a real doc.
+- **Brain/imports copies.** When a `brain` doc and an `imports` doc share a
+  file stem, only the brain copy injects, in the better of the two slots.
+  Two same-stem docs from the same source both stay. On an equal score,
+  `recall query` and auto-recall both rank the brain copy first.
+- **`auto_recall_inject_policy`** (`score` default, or `rank`), with
+  `auto_recall_rank_top` (2) and `auto_recall_rank_ratio` (0.8). `rank`
+  injects the top N in retriever order, plus one more only when its RRF
+  score is at least the ratio times the top RRF score. The ratio never reads
+  rerank scores. Evaluate `rank` with `auto_recall_min_score` at 0.0 or 0.3:
+  at an equal floor, `rank` injects a subset of what `score` injects.
+- **`auto_recall_rerank_policy`** (`off` default, or `shape`). The hook
+  always sends an explicit `rerank` bool. Under `shape` it is true only for
+  short, question-shaped prompts (under 300 characters, no ID token, no URL,
+  no pasted block). The daemon reranks only when it was started with
+  `--rerank`; otherwise it answers unranked and reports `reranked: false`.
+  So `shape` needs a daemon restarted with `--rerank` to have any effect.
+
+The block header and the `## <path> (score X.XX)` lines do not change under
+any policy; `recall/utilization.py` parses them.
+
+Choose these values with the real-prompt eval against a brain copy, never
+on the live brain: `make eval-real EVAL_ARGS="--split train --set
+auto_recall_inject_policy=rank --set auto_recall_min_score=0.3"`, and
+`--rerank-policy shape` for the rerank policy.
+
 Other clients can use recall through CLI or MCP today. Per-prompt auto-injection
 for another client should be implemented as a client-specific adapter rather
 than by weakening the core recall contract.

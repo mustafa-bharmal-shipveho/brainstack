@@ -798,3 +798,96 @@ class TestOversizeEndToEnd:
         handle_hook("UserPromptSubmit", config=tmp_config)
         assert len(spy.calls) == 1
         assert _auto_recall_ext(tmp_config)["x_path"] == "daemon"
+
+
+# ---------- U5 / U6: inject policy knobs and the explicit rerank bool ----------
+
+class TestRerankPolicyRequestU6:
+    """The hook always sends an explicit `rerank` boolean. `None` would
+    let the daemon fall back to its own start-up default, so the policy
+    in the user's config would not decide anything."""
+
+    _SHAPED = "how does the dedup store decide a doc was already shown?"
+
+    @pytest.mark.parametrize("prompt", [
+        _SHAPED,
+        "why is PKG_123 stuck at the facility?",
+        "what does https://example.com/docs/recall say?",
+        "what is this log\nERROR one\nERROR two\nERROR three",
+    ])
+    def test_off_policy_sends_false_on_every_request(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys, prompt,
+    ):
+        assert tmp_config.auto_recall_rerank_policy == "off"
+        spy = _patch(monkeypatch, daemon_return=(_wire_response(), None),
+                     loader=_RecordingLoader())
+        stdin_with({"session_id": "s", "prompt": prompt})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        assert spy.only_call["rerank"] is False
+
+    def test_shape_policy_sends_true_for_a_short_question(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys,
+    ):
+        monkeypatch.setattr(tmp_config, "auto_recall_rerank_policy", "shape")
+        spy = _patch(monkeypatch, daemon_return=(_wire_response(), None),
+                     loader=_RecordingLoader())
+        stdin_with({"session_id": "s", "prompt": self._SHAPED})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        assert spy.only_call["rerank"] is True
+
+    @pytest.mark.parametrize("prompt", [
+        "why is PKG_123 stuck at the facility?",
+        "what does https://example.com/docs/recall say?",
+        "what is this log\nERROR one\nERROR two\nERROR three",
+    ])
+    def test_shape_policy_sends_false_for_ids_urls_and_pastes(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys, prompt,
+    ):
+        monkeypatch.setattr(tmp_config, "auto_recall_rerank_policy", "shape")
+        spy = _patch(monkeypatch, daemon_return=(_wire_response(), None),
+                     loader=_RecordingLoader())
+        stdin_with({"session_id": "s", "prompt": prompt})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        assert spy.only_call["rerank"] is False
+
+    def test_daemon_query_forwards_rerank_to_the_client(self, monkeypatch, tmp_path):
+        """`_daemon_query` is the seam every test above fakes; this pins that
+        the real one puts the bool on the wire request."""
+        from recall import daemon_client
+        seen: list[dict] = []
+
+        def fake_query(prompt, **kwargs):
+            seen.append(kwargs)
+            return _wire_response()
+
+        monkeypatch.setattr(daemon_client, "query", fake_query)
+        hooks_mod._daemon_query(_PROMPT, k=5, session_id="s",
+                                socket_path=tmp_path / "x.sock", budget_ms=100,
+                                rerank=True)
+        assert seen and seen[0]["rerank"] is True
+
+
+class TestInjectPolicyReachesBuilderU5:
+    def test_policy_knobs_reach_the_builder(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys,
+    ):
+        import runtime.adapters.claude_code.auto_recall as ar_mod
+        _patch(monkeypatch, daemon_return=(_wire_response(), None),
+               loader=_RecordingLoader())
+        seen: list[dict] = []
+        real = ar_mod.build_recall_block
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(ar_mod, "build_recall_block", spy)
+        monkeypatch.setattr(tmp_config, "auto_recall_inject_policy", "rank")
+        monkeypatch.setattr(tmp_config, "auto_recall_rank_top", 3)
+        monkeypatch.setattr(tmp_config, "auto_recall_rank_ratio", 0.5)
+        stdin_with({"session_id": "s", "prompt": _PROMPT})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        assert len(seen) == 1
+        assert seen[0]["inject_policy"] == "rank"
+        assert seen[0]["rank_top"] == 3
+        assert seen[0]["rank_ratio"] == 0.5

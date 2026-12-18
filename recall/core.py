@@ -77,8 +77,17 @@ def _is_needs_review(doc: Document) -> bool:
     return False
 
 
-def _rank_key(r: QueryResult) -> tuple[float, str]:
-    """Sort key: best signal first, path as the deterministic tie-break.
+def _source_rank(doc: Document) -> int:
+    """Tie-break on source: the `brain` copy of a doc sorts ahead of any
+    other source's copy (typically the `imports` mirror) on an equal score.
+    A path-only tie-break put `.../imports/...` first, because it sorts before
+    `.../memory/...`, so the mirror won every tie with its own original."""
+    return 0 if doc.source == "brain" else 1
+
+
+def _rank_key(r: QueryResult) -> tuple[float, int, str]:
+    """Sort key: best signal first, then brain before other sources, then
+    path as the deterministic tie-break.
 
     The cross-encoder score is the more accurate signal and the one the S4
     relevance gate thresholds on, so it wins whenever it is present. Results
@@ -86,7 +95,7 @@ def _rank_key(r: QueryResult) -> tuple[float, str]:
     cheap RRF `score`, which is today's behaviour unchanged.
     """
     primary = r.rerank_score if r.rerank_score is not None else r.score
-    return (-float(primary), r.document.path)
+    return (-float(primary), _source_rank(r.document), r.document.path)
 
 
 def _demote_rerank_score(value: float, penalty: float) -> float:
@@ -190,12 +199,14 @@ def _valid_from_sort_value(doc: Document) -> float:
 
 def _temporal_rank_key(r: QueryResult) -> tuple:
     """_rank_key plus temporal tie-breaks: superseded sinks on equal scores;
-    among non-superseded equals, the later valid_from wins."""
+    among non-superseded equals, the later valid_from wins; then brain before
+    other sources, then path."""
     primary = r.rerank_score if r.rerank_score is not None else r.score
     return (
         -float(primary),
         _is_superseded(r.document),
         -_valid_from_sort_value(r.document),
+        _source_rank(r.document),
         r.document.path,
     )
 

@@ -18,6 +18,7 @@ in cleanly without setting up qdrant/fastembed.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -74,6 +75,112 @@ _TELEMETRY_SCORE_CAP = 3
 # between the compact separators events.py measures with and whatever a
 # consumer re-encodes with.
 _PATHS_JSON_MAX_BYTES = 1000
+
+# U5 (KTD8): paths that never inject, whatever their score. The index file
+# is a table of contents, not content; trash is deleted material; claims are
+# machine-extracted fragments of docs that can inject on their own. Matched
+# with fnmatch, where `*` also crosses `/`, against a `/`-led posix path.
+_EXCLUDE_GLOBS = ("**/MEMORY.md", "**/.trash/**", "**/semantic/claims/**")
+
+# Source names whose same-stem pairs collapse to the brain copy. The imports
+# mirror holds copies of brain docs under a different path, and dedup keys
+# on path, so without this the same memory injects twice.
+_BRAIN_SOURCE = "brain"
+_IMPORTS_SOURCE = "imports"
+
+# U6 (KTD10): a prompt is "rerank-shaped" when it is short, carries no ID
+# token, no URL, and no pasted block. The cross-encoder helped on short
+# question-shaped prompts only; on IDs and pastes it reordered toward noise.
+_SHAPE_MAX_CHARS = 300
+_URL_RE = re.compile(r"https?://\S+")
+_ID_TOKEN_RE = re.compile(
+    r"\b[A-Za-z]+_[A-Za-z0-9]*\d[A-Za-z0-9]*\b"          # PKG_01ABC, ASSET_9
+    r"|\b[A-Z]{2,}-\d{3,}\b"                               # NOC-20260917, ABC-123
+    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+    r"|\b[0-9a-f]{12,}\b",
+    re.I,
+)
+
+
+def is_rerank_shaped(prompt: str) -> bool:
+    """KTD10 shape test: under 300 chars, no ID token, no URL, no pasted
+    block (a code fence, or two or more line breaks). The eval imports this
+    same function, so it scores exactly what the hook ships."""
+    p = prompt.strip()
+    if len(p) >= _SHAPE_MAX_CHARS:
+        return False
+    if _URL_RE.search(p) or _ID_TOKEN_RE.search(p):
+        return False
+    return "```" not in p and p.count("\n") < 2
+
+
+def rerank_for_prompt(prompt: str, policy: str) -> bool:
+    """The explicit `rerank` bool the hook sends for `prompt`.
+
+    `shape` asks for reranking only on shaped prompts. `off`, and any value
+    the config layer would not have produced, ask for none: an unknown
+    policy must never turn on a slow path.
+    """
+    if policy == "shape":
+        return is_rerank_shaped(prompt)
+    return False
+
+
+def _is_excluded(path: str) -> bool:
+    p = path.replace("\\", "/")
+    if not p.startswith("/"):
+        p = "/" + p
+    return any(fnmatch.fnmatchcase(p, g) for g in _EXCLUDE_GLOBS)
+
+
+def _collapse_brain_imports(
+    candidates: "list[RecallCandidate]",
+) -> "list[RecallCandidate]":
+    """Drop an `imports` candidate when a `brain` candidate shares its file
+    stem, keeping the brain copy in the better (earlier) of the two slots.
+
+    Only that cross-source pair collapses. Two same-stem docs from the same
+    source are different docs (`a/notes.md`, `b/notes.md`) and both stay.
+    """
+    brain_by_stem: dict[str, int] = {}
+    for i, c in enumerate(candidates):
+        if c.source == _BRAIN_SOURCE:
+            brain_by_stem.setdefault(Path(c.path).stem, i)
+    if not brain_by_stem:
+        return list(candidates)
+
+    # Slot each brain copy at the earliest position of its stem group.
+    slot_of: dict[int, int] = {}
+    for i, c in enumerate(candidates):
+        if c.source != _IMPORTS_SOURCE:
+            continue
+        b = brain_by_stem.get(Path(c.path).stem)
+        if b is not None and i < slot_of.get(b, b):
+            slot_of[b] = i
+
+    keyed: list[tuple[int, int, RecallCandidate]] = []
+    for i, c in enumerate(candidates):
+        if c.source == _IMPORTS_SOURCE and Path(c.path).stem in brain_by_stem:
+            continue
+        keyed.append((slot_of.get(i, i), i, c))
+    keyed.sort(key=lambda t: (t[0], t[1]))
+    return [c for _, _, c in keyed]
+
+
+def _rank_select(
+    candidates: "list[RecallCandidate]", *, top: int, ratio: float,
+) -> "list[RecallCandidate]":
+    """KTD7 rank rule: the first `top` candidates in retriever order, plus
+    the next one only when its RRF `score` is at least `ratio` times the
+    highest RRF score in the list. Rerank scores are never read here: they
+    are raw logits, often negative, and a ratio over them is meaningless."""
+    top = max(1, int(top))
+    selected = list(candidates[:top])
+    if len(candidates) > top:
+        best = max(c.score for c in candidates)
+        if candidates[top].score >= ratio * best:
+            selected.append(candidates[top])
+    return selected
 
 
 class _Retriever(Protocol):
@@ -209,6 +316,9 @@ def build_recall_block(
     min_rerank: float | None = None,
     dedup_store: "Any | None" = None,
     brain_root: "Any | None" = None,
+    inject_policy: str = "score",
+    rank_top: int = 2,
+    rank_ratio: float = 0.8,
 ) -> "tuple[str, dict, list[RecallCandidate]]":
     """Run recall, render the injection block.
 
@@ -218,9 +328,13 @@ def build_recall_block(
     Pipeline (telemetry contract v1.2)::
 
         retriever.query  ->  normalize_results
+                         ->  exclude globs    (_EXCLUDE_GLOBS)
+                         ->  brain/imports    (same stem: keep brain)
                          ->  RRF pre-filter   (score >= min_score)
                          ->  rerank gate      (rerank_score >= min_rerank,
                                                off iff min_rerank is None)
+                         ->  inject policy    ("score": no further cut;
+                                               "rank": _rank_select)
                          ->  session dedup    (dedup_store.split)
                          ->  budgeted render
 
@@ -289,14 +403,25 @@ def build_recall_block(
     reported = getattr(retriever, "query_ms", None)
     query_ms = int(reported) if isinstance(reported, (int, float)) else local_ms
 
+    if inject_policy not in ("score", "rank"):
+        raise ValueError(
+            f"inject_policy must be 'score' or 'rank', got {inject_policy!r}")
+
     candidates = normalize_results(raw_results)
     k_candidates = len(candidates)
 
-    # --- gate 1: the RRF pre-filter. Cheap and always available.
+    # --- gate 0: never-inject paths, then the brain/imports collapse. Both
+    # run before any score gate, so an index file or an imported copy never
+    # takes a slot the rank policy would otherwise give a real doc.
+    eligible = _collapse_brain_imports(
+        [c for c in candidates if not _is_excluded(c.path)])
+
+    # --- gate 1: the RRF pre-filter. Cheap and always available. Under the
+    # rank policy it is the floor below which nothing injects.
     if min_score > 0.0:
-        survivors = [c for c in candidates if c.score >= min_score]
+        survivors = [c for c in eligible if c.score >= min_score]
     else:
-        survivors = list(candidates)
+        survivors = list(eligible)
 
     # Score samples describe the survivors of the RRF pre-filter, BEFORE
     # the rerank gate and dedup. Sampling the injected set instead would
@@ -328,6 +453,12 @@ def build_recall_block(
     else:
         passed = [c for c in survivors
                   if c.rerank_score is None or c.rerank_score >= min_rerank]
+
+    # --- gate 2b: the injection policy. "score" adds no cut of its own;
+    # "rank" keeps the top N by retriever order plus at most one close
+    # follower (KTD7).
+    if inject_policy == "rank":
+        passed = _rank_select(passed, top=rank_top, ratio=rank_ratio)
     k_gated_out = k_candidates - len(passed)
 
     # --- gate 3: per-session dedup. Re-showing the same doc on every

@@ -1720,3 +1720,77 @@ def test_new_file_is_queryable_after_refresh_once(
     assert str(new_doc) in paths, (
         f"a file written after startup was not queryable after refresh_once: {paths}"
     )
+
+
+# ---------------------------------------------------------------------------
+# U6 (KTD10): a per-request rerank=True never cold-loads a cross-encoder
+# ---------------------------------------------------------------------------
+
+
+def test_no_rerank_daemon_answers_rerank_true_unranked(fake_daemon):
+    """Started without the reranker, the daemon serves `rerank=True` as an
+    ordinary unranked query and says so, instead of loading a model inside
+    the hook's latency budget."""
+    daemon, _sock, retriever = fake_daemon(start=False, rerank=False)
+
+    resp = daemon.handle_request(_query_req(rerank=True))
+
+    assert resp["ok"] is True, resp
+    assert resp["reranked"] is False
+    assert retriever.calls[-1]["rerank"] is False
+    assert resp["model"]["reranker"] == "none"
+
+
+def test_no_rerank_daemon_loads_no_model_for_rerank_true(fake_daemon, monkeypatch):
+    """Same rule against the REAL `HybridRetriever.query`, backend faked:
+    the cross-encoder entry point is never reached."""
+    from recall import core
+    from recall import qdrant_backend as qb
+
+    doc = core.Document(path="/b/memory/a.md", source="brain", title="a",
+                        frontmatter={}, body="a", text="a")
+    monkeypatch.setattr(qb, "query_hybrid",
+                        lambda *a, **kw: [core.QueryResult(document=doc, score=0.5)])
+    loads: list = []
+
+    def _rerank_results(*a, **kw):
+        loads.append(kw)
+        raise AssertionError("cross-encoder must not load")
+
+    monkeypatch.setattr(qb, "rerank_results", _rerank_results)
+    retriever = object.__new__(core.HybridRetriever)
+    retriever.__dict__.update(
+        _dense_model="d", _sparse_model="s", _reranker="none",
+        _reranker_model="m", _rerank_n=10, _needs_review_policy="demote",
+        _needs_review_penalty=0.5, _superseded_policy="demote",
+        _superseded_penalty=0.5, _mode="hybrid", _client=None, documents=[],
+        _collections={"brain"},
+    )
+    daemon, _sock, _ = fake_daemon(start=False, rerank=False, retriever=retriever)
+
+    resp = daemon.handle_request(_query_req(rerank=True))
+
+    assert resp["ok"] is True, resp
+    assert resp["reranked"] is False
+    assert loads == []
+
+
+@pytest.mark.parametrize("requested,expected", [(True, True), (False, False), (None, True)])
+def test_rerank_daemon_honours_the_request(fake_daemon, requested, expected):
+    """With the reranker resident, the per-request bool still decides, and
+    an absent bool keeps the start-up default."""
+    daemon, _sock, retriever = fake_daemon(start=False, rerank=True)
+
+    resp = daemon.handle_request(_query_req(rerank=requested))
+
+    assert resp["reranked"] is expected
+    assert retriever.calls[-1]["rerank"] is expected
+
+
+def test_no_rerank_daemon_status_unchanged_by_rerank_requests(fake_daemon):
+    daemon, _sock, _retriever = fake_daemon(start=False, rerank=False)
+    before = daemon.status()
+    daemon.handle_request(_query_req(rerank=True))
+    after = daemon.status()
+    assert before["rerank"] is False and after["rerank"] is False
+    assert before["reranker_model"] == after["reranker_model"]

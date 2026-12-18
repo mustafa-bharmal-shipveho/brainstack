@@ -713,3 +713,67 @@ class TestLayerParsingIsNotRepeated:
         cwd = str(runtime_home.cwd_path.resolve())
         assert cwd not in [str(Path(p).resolve()) for p in cfg.config_layers]
         assert reads.count(cwd) == 1, reads
+
+
+class TestInjectAndRerankPolicyKeys:
+    """U5 / U6 keys: `auto_recall_inject_policy`, `auto_recall_rank_top`,
+    `auto_recall_rank_ratio`, `auto_recall_rerank_policy`."""
+
+    def test_defaults(self, runtime_home):
+        runtime_home.drop_global()
+        for cfg in (RuntimeConfig(), RuntimeConfig.load()):
+            assert cfg.auto_recall_inject_policy == "score"
+            assert cfg.auto_recall_rank_top == 2
+            assert cfg.auto_recall_rank_ratio == pytest.approx(0.8)
+            assert cfg.auto_recall_rerank_policy == "off"
+
+    def test_keys_are_readable_from_a_layer(self, runtime_home):
+        runtime_home.write_global(
+            "[tool.recall.runtime]\n"
+            'auto_recall_inject_policy = "rank"\n'
+            "auto_recall_rank_top = 3\n"
+            "auto_recall_rank_ratio = 0.7\n"
+            'auto_recall_rerank_policy = "shape"\n'
+        )
+        cfg = RuntimeConfig.load()
+        assert cfg.auto_recall_inject_policy == "rank"
+        assert cfg.auto_recall_rank_top == 3
+        assert cfg.auto_recall_rank_ratio == pytest.approx(0.7)
+        assert cfg.auto_recall_rerank_policy == "shape"
+
+    def test_policy_values_are_case_and_space_insensitive(self, runtime_home):
+        runtime_home.write_global(
+            "[tool.recall.runtime]\n"
+            'auto_recall_inject_policy = " Rank "\n'
+            'auto_recall_rerank_policy = "SHAPE"\n'
+        )
+        cfg = RuntimeConfig.load()
+        assert cfg.auto_recall_inject_policy == "rank"
+        assert cfg.auto_recall_rerank_policy == "shape"
+
+    def test_unknown_policy_value_falls_to_next_layer(self, runtime_home):
+        runtime_home.write_global(
+            "[tool.recall.runtime]\n"
+            'auto_recall_inject_policy = "rank"\n'
+            'auto_recall_rerank_policy = "shape"\n'
+        )
+        runtime_home.write_cwd(
+            "[tool.recall.runtime]\n"
+            'auto_recall_inject_policy = "ranked"\n'
+            'auto_recall_rerank_policy = "always"\n'
+        )
+        cfg = RuntimeConfig.load()
+        assert cfg.auto_recall_inject_policy == "rank"
+        assert cfg.auto_recall_rerank_policy == "shape"
+
+    def test_unknown_policy_value_in_last_layer_falls_to_default(self, runtime_home):
+        runtime_home.write_global(
+            "[tool.recall.runtime]\n"
+            'auto_recall_inject_policy = "rankish"\n'
+            "auto_recall_rank_top = \"lots\"\n"
+            'auto_recall_rerank_policy = 1\n'
+        )
+        cfg = RuntimeConfig.load()
+        assert cfg.auto_recall_inject_policy == "score"
+        assert cfg.auto_recall_rank_top == 2
+        assert cfg.auto_recall_rerank_policy == "off"
