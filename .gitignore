@@ -32,6 +32,7 @@ DESIGN_NOTES.md
 *.jsonl
 !templates/lessons.jsonl.example
 !examples/**/*.jsonl
+!tests/eval/fixtures/*.jsonl
 candidates/
 semantic/lessons.jsonl
 episodic/AGENT_LEARNINGS.jsonl

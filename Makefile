@@ -59,6 +59,19 @@ dream: ## Run the dream cycle once
 bench: ## Run the auto-recall A/B retrieval benchmark (see eval/RESULTS.md)
 	$(PY) eval/bench_recall_ab.py
 
+# Real-prompt eval (local only, never part of test-ci). Every path is private:
+# a COPY of the brain, and its own XDG config and cache. See eval/README.md.
+EVAL_HOME ?= $(HOME)/.local/share/recall/eval
+EVAL_BRAIN ?= $(EVAL_HOME)/brain-copy
+EVAL_XDG_CONFIG ?= $(EVAL_HOME)/xdg-config
+EVAL_XDG_CACHE ?= $(EVAL_HOME)/xdg-cache
+EVAL_ARGS ?=
+
+.PHONY: eval-real
+eval-real: ## Score auto-recall on real prompts against a private brain copy (local only)
+	$(PY) eval/real_prompt_eval.py run --brain-copy $(EVAL_BRAIN) \
+		--xdg-config $(EVAL_XDG_CONFIG) --xdg-cache $(EVAL_XDG_CACHE) $(EVAL_ARGS)
+
 .PHONY: clean
 clean: ## Remove pyc / __pycache__ / pytest cache
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
