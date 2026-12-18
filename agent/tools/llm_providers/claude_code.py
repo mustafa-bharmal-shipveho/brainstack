@@ -98,6 +98,13 @@ class ClaudeCodeProvider(LLMProvider):
             "--output-format", "json",
             "--model", model,
             "--max-budget-usd", str(max_budget_usd),
+            # The summarizer needs no tools: with them, haiku tried MCP
+            # calls that ran past the timeout. No session file either:
+            # each saved transcript became a "session" the digest job
+            # then tried to summarize.
+            "--tools", "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
         ]
         if json_schema is not None:
             cmd += ["--json-schema", json.dumps(json_schema)]

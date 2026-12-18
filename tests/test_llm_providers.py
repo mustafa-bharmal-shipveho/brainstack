@@ -230,6 +230,21 @@ class TestClaudeCodeProvider:
             f"is present (got reason: {reason!r})"
         )
 
+    def test_cmd_isolates_summarizer_from_tools_mcp_and_session_files(
+        self, providers_mod
+    ):
+        """U4: inside `claude -p` haiku had the full toolset and MCP
+        servers, and tried an MCP call that ran past the timeout. Every
+        call also wrote a session transcript that the digest job later
+        tried to summarize (the self-transcript loop). The summarizer
+        needs neither tools nor a saved session."""
+        p = self._provider(providers_mod)
+        cmd = p._build_cmd("haiku", {"type": "object"}, 0.05)
+        assert "--no-session-persistence" in cmd
+        assert "--strict-mcp-config" in cmd
+        i = cmd.index("--tools")
+        assert cmd[i + 1] == ""
+
     def test_invoke_sets_headless_env_and_keeps_inherited_env(
         self, providers_mod, monkeypatch
     ):
@@ -380,6 +395,39 @@ class TestClaudeCodeProvider:
                 p.invoke(system="s", prompt="p",
                          json_schema={"type": "object",
                                       "required": ["answer"]})
+
+    def test_refusal_without_json_raises_with_preview(self, providers_mod):
+        """Shape observed in production (U4): haiku summarizing a digest
+        self-transcript answers with prose refusing to call
+        StructuredOutput, no `structured_output`, no JSON in `result`.
+        Both attempts fail and the error carries a preview of the text."""
+        p = self._provider(providers_mod)
+        from llm_providers.base import LLMError
+        refusal = ("I will not call StructuredOutput again.\n\nThe tool's "
+                   "specification is documented and absolute.")
+        calls = {"n": 0}
+
+        def fake_run(cmd, *args, **kwargs):
+            calls["n"] += 1
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0,
+                stdout=json.dumps({"type": "result", "subtype": "success",
+                                   "is_error": False, "result": refusal,
+                                   "usage": {"input_tokens": 1,
+                                             "output_tokens": 1}}),
+                stderr="",
+            )
+
+        with patch("shutil.which", return_value="/usr/local/bin/claude"), \
+             patch("subprocess.run", side_effect=fake_run):
+            with pytest.raises(LLMError) as ei:
+                p.invoke(system="s", prompt="p",
+                         json_schema={"type": "object",
+                                      "required": ["answer"]})
+        assert calls["n"] == 2
+        msg = str(ei.value)
+        assert "schema validation failed after retry" in msg
+        assert "I will not call StructuredOutput again." in msg
 
     def test_invoke_surfaces_nonzero_exit(self, providers_mod):
         p = self._provider(providers_mod)
