@@ -51,6 +51,11 @@ DIGEST_FAILED_RUNS_WARN = 2
 # (Claude + Codex desktop) and about 78 headless `codex exec` rollouts a
 # day, so 100 is roughly one full day of arrivals left undigested.
 DIGEST_PENDING_WARN = 100
+# digest_backlog: WARN when digests are enabled (`<brain>/.digests-enabled`)
+# and the newest status row is older than this. The job runs hourly, so
+# three missed ticks in a row means it stopped, not that it is slow.
+DIGEST_STALE_HOURS = 3.0
+DIGESTS_ENABLED_REL = Path(".digests-enabled")
 # A local AF_UNIX connect either completes in microseconds or the socket is
 # not being served. 0.5 s only bought a longer stall on the failure path.
 DAEMON_CONNECT_TIMEOUT_S = 0.15
@@ -595,9 +600,16 @@ def check_digest_backlog(env: HealthEnv) -> CheckResult:
     """Session-digest pipeline progress, from `runtime/digest_status.json`
     (written by `digest_cli.py incremental` every hourly tick).
 
-    WARN when `consecutive_failed_runs` reaches DIGEST_FAILED_RUNS_WARN
-    (runs that attempted sessions and wrote no digest), or when `pending`
-    grew since the previous run and is at least DIGEST_PENDING_WARN.
+    WARN when any of these holds:
+      - the row carries `error` (the run could not start, for example no
+        LLM provider);
+      - digests are enabled (`<brain>/.digests-enabled`) and the row is
+        older than DIGEST_STALE_HOURS (the hourly job stopped writing);
+      - `consecutive_failed_runs` reaches DIGEST_FAILED_RUNS_WARN (runs
+        that wrote no digest, or stopped on a systemic failure);
+      - `given_up` rose since the previous run (`previous_given_up`);
+      - `pending` grew since the previous run and is at least
+        DIGEST_PENDING_WARN.
     PASS with the counts otherwise. SKIP when the status file is missing
     (digests not enabled, or the job never ran). Statuses written before
     the history keys existed read as zero failed runs and no growth."""
@@ -617,16 +629,24 @@ def check_digest_backlog(env: HealthEnv) -> CheckResult:
 
     pending = _int("pending") or 0
     prev_pending = _int("previous_pending")
+    given_up = _int("given_up") or 0
+    prev_given_up = _int("previous_given_up")
     failed_runs = _int("consecutive_failed_runs") or 0
+    error = data.get("error")
     parts = [
         f"processed={_int('processed') or 0}",
         f"written={_int('written') or 0}",
         f"failed={_int('failed') or 0}",
-        f"given_up={_int('given_up') or 0}",
+        f"given_up={given_up}"
+        + (f" (was {prev_given_up})" if prev_given_up is not None else ""),
         f"pending={pending}"
         + (f" (was {prev_pending})" if prev_pending is not None else ""),
         f"consecutive_failed_runs={failed_runs}",
     ]
+    if data.get("systemic_failure") is True:
+        parts.append("systemic_failure=true")
+    if isinstance(error, str) and error:
+        parts.append(f"error={error}")
     ts = _parse_iso_z(str(data.get("ts") or ""))
     evidence = (f"last run {_ts(ts)}: " if ts is not None else "") \
         + " ".join(parts)
@@ -636,11 +656,39 @@ def check_digest_backlog(env: HealthEnv) -> CheckResult:
         f"then run {_brain_display(brain)}/tools/digest_cli.py incremental "
         "by hand"
     )
+    run_by_hand = (
+        f"run {_brain_display(brain)}/tools/digest_cli.py incremental by "
+        "hand and read its output"
+    )
+    if isinstance(error, str) and error:
+        return CheckResult(
+            "digest_backlog", "WARN",
+            evidence + "; the last digest run could not start",
+            "fix the provider (`digest_cli.py provider list` names the "
+            "step), then " + run_by_hand,
+        )
+    if (ts is not None and (brain / DIGESTS_ENABLED_REL).is_file()):
+        age_h = (env.now - ts).total_seconds() / 3600.0
+        if age_h > DIGEST_STALE_HOURS:
+            return CheckResult(
+                "digest_backlog", "WARN",
+                evidence + f"; no digest run for {age_h:.0f}h",
+                "check that the claude-extras LaunchAgent is loaded "
+                "(`launchctl list | grep claude-extras`), then "
+                + run_by_hand,
+            )
     if failed_runs >= DIGEST_FAILED_RUNS_WARN:
         return CheckResult(
             "digest_backlog", "WARN",
             evidence + f"; {failed_runs} runs in a row wrote no digest",
             fix,
+        )
+    if prev_given_up is not None and given_up > prev_given_up:
+        return CheckResult(
+            "digest_backlog", "WARN",
+            evidence + f"; {given_up - prev_given_up} more session(s) "
+            "given up after repeated failures",
+            fix + "; to retry one, delete its rows from the ledger",
         )
     if (prev_pending is not None and pending > prev_pending
             and pending >= DIGEST_PENDING_WARN):

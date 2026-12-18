@@ -26,7 +26,7 @@ import os
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -133,36 +133,83 @@ def _is_excluded(path: str) -> bool:
     return any(fnmatch.fnmatchcase(p, g) for g in _EXCLUDE_GLOBS)
 
 
+def _file_sha256(path: str, cache: "dict[str, str | None]") -> "str | None":
+    """sha256 of the file bytes at `path`, or None when it cannot be read.
+    Cached per call: one file can pair with several candidates."""
+    if path not in cache:
+        try:
+            cache[path] = hashlib.sha256(
+                Path(path).expanduser().read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            cache[path] = None
+    return cache[path]
+
+
+def _max_rerank(a: "float | None", b: "float | None") -> "float | None":
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
+
+
 def _collapse_brain_imports(
     candidates: "list[RecallCandidate]",
 ) -> "list[RecallCandidate]":
-    """Drop an `imports` candidate when a `brain` candidate shares its file
-    stem, keeping the brain copy in the better (earlier) of the two slots.
+    """Drop an `imports` candidate when a `brain` candidate is the same
+    file: same stem AND byte-identical file content. The brain copy is kept
+    in the better (earlier) of the two slots, with the higher `score` and
+    the higher `rerank_score` of the pair.
 
-    Only that cross-source pair collapses. Two same-stem docs from the same
-    source are different docs (`a/notes.md`, `b/notes.md`) and both stay.
+    Keeping the pair maxima matters because this runs before the score
+    gates: with an imports copy at 0.74, a brain copy at 0.66 and a 0.70
+    floor, keeping the brain copy's own score would drop a doc that passed.
+
+    Files are read only for stem matches. When either file cannot be read,
+    or the bytes differ, both stay: a same-named doc with other content is
+    a different doc. Two same-stem docs from the same source always stay
+    (`a/notes.md`, `b/notes.md`).
     """
-    brain_by_stem: dict[str, int] = {}
+    brains_by_stem: dict[str, list[int]] = {}
     for i, c in enumerate(candidates):
         if c.source == _BRAIN_SOURCE:
-            brain_by_stem.setdefault(Path(c.path).stem, i)
-    if not brain_by_stem:
+            brains_by_stem.setdefault(Path(c.path).stem, []).append(i)
+    if not brains_by_stem:
         return list(candidates)
 
-    # Slot each brain copy at the earliest position of its stem group.
+    shas: "dict[str, str | None]" = {}
+    dropped: set[int] = set()
     slot_of: dict[int, int] = {}
+    merged: dict[int, RecallCandidate] = {}
     for i, c in enumerate(candidates):
         if c.source != _IMPORTS_SOURCE:
             continue
-        b = brain_by_stem.get(Path(c.path).stem)
-        if b is not None and i < slot_of.get(b, b):
-            slot_of[b] = i
+        brain_idxs = brains_by_stem.get(Path(c.path).stem)
+        if not brain_idxs:
+            continue
+        imp_sha = _file_sha256(c.path, shas)
+        if imp_sha is None:
+            continue
+        for b in brain_idxs:
+            if _file_sha256(candidates[b].path, shas) != imp_sha:
+                continue
+            kept = merged.get(b, candidates[b])
+            merged[b] = replace(
+                kept,
+                score=max(kept.score, c.score),
+                rerank_score=_max_rerank(kept.rerank_score, c.rerank_score),
+            )
+            slot_of[b] = min(slot_of.get(b, b), i)
+            dropped.add(i)
+            break
 
+    if not dropped:
+        return list(candidates)
     keyed: list[tuple[int, int, RecallCandidate]] = []
     for i, c in enumerate(candidates):
-        if c.source == _IMPORTS_SOURCE and Path(c.path).stem in brain_by_stem:
+        if i in dropped:
             continue
-        keyed.append((slot_of.get(i, i), i, c))
+        keyed.append((slot_of.get(i, i), i, merged.get(i, c)))
     keyed.sort(key=lambda t: (t[0], t[1]))
     return [c for _, _, c in keyed]
 
@@ -329,7 +376,9 @@ def build_recall_block(
 
         retriever.query  ->  normalize_results
                          ->  exclude globs    (_EXCLUDE_GLOBS)
-                         ->  brain/imports    (same stem: keep brain)
+                         ->  brain/imports    (same stem and bytes:
+                                               keep brain, pair max
+                                               score/rerank)
                          ->  RRF pre-filter   (score >= min_score)
                          ->  rerank gate      (rerank_score >= min_rerank,
                                                off iff min_rerank is None)

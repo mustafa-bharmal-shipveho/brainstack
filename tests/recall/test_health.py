@@ -1057,6 +1057,67 @@ def test_digest_backlog_small_growth_or_shrinking_backlog_passes(
     assert health.check_digest_backlog(env).status == "PASS"
 
 
+def test_digest_backlog_warn_when_stale_and_digests_enabled(
+        make_env, tmp_path: Path):
+    """The hourly job stopped writing (unloaded agent, crash before the
+    receipt): a last-good row must not read PASS forever."""
+    env = make_env(tmp_path)
+    (env.brain_root / ".digests-enabled").touch()
+    stale = (NOW - timedelta(hours=health.DIGEST_STALE_HOURS, minutes=5))
+    _digest_status(env.brain_root, ts=stale.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   written=3, failed=0, consecutive_failed_runs=0)
+
+    res = health.check_digest_backlog(env)
+
+    assert res.status == "WARN"
+    assert "no digest run" in res.evidence
+
+
+def test_digest_backlog_stale_without_marker_or_fresh_passes(
+        make_env, tmp_path: Path):
+    env = make_env(tmp_path)
+    old = (NOW - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _digest_status(env.brain_root, ts=old, written=3)
+    # Digests not enabled: an old receipt is not an alarm.
+    assert health.check_digest_backlog(env).status == "PASS"
+
+    (env.brain_root / ".digests-enabled").touch()
+    fresh = (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _digest_status(env.brain_root, ts=fresh, written=3)
+    assert health.check_digest_backlog(env).status == "PASS"
+
+
+def test_digest_backlog_warn_when_given_up_rose(make_env, tmp_path: Path):
+    env = make_env(tmp_path)
+    _digest_status(env.brain_root, written=2, failed=1, given_up=4,
+                   previous_given_up=3, consecutive_failed_runs=0)
+
+    res = health.check_digest_backlog(env)
+
+    assert res.status == "WARN"
+    assert "given_up=4 (was 3)" in res.evidence
+    assert "_failed.jsonl" in res.fix
+
+
+def test_digest_backlog_steady_given_up_passes(make_env, tmp_path: Path):
+    env = make_env(tmp_path)
+    _digest_status(env.brain_root, written=2, given_up=4,
+                   previous_given_up=4)
+    assert health.check_digest_backlog(env).status == "PASS"
+
+
+def test_digest_backlog_warn_on_error_row(make_env, tmp_path: Path):
+    env = make_env(tmp_path)
+    _digest_status(env.brain_root, processed=0, written=0, failed=0,
+                   consecutive_failed_runs=1,
+                   error="no LLM provider available")
+
+    res = health.check_digest_backlog(env)
+
+    assert res.status == "WARN"
+    assert "error=no LLM provider available" in res.evidence
+
+
 def test_digest_backlog_registered_in_checks():
     assert health.check_digest_backlog in health.CHECKS
 

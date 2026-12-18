@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+**Recall quality and digest unblock.**
+
+- Session digests: candidates are listed without parsing, filtered to the last
+  60 days and past a 60-minute settle window, and processed newest first. The
+  digest job's own `claude -p` transcripts and headless `codex exec` rollouts
+  are skipped. The summarizer runs with no tools, no MCP, and no saved
+  session. Failures go to a `_failed.jsonl` ledger keyed by session id and
+  content hash. Only content failures (schema validation, no parsed digest)
+  count toward the 3-attempt give-up; a systemic failure (CLI exit, timeout,
+  bad envelope) counts no attempt and stops the run. `digest_status.json`
+  gains `failed`, `given_up`, `consecutive_failed_runs`, `previous_pending`,
+  `previous_given_up`, `systemic_failure`, and an `error` row when no
+  provider is available. The new `digest_backlog` health check warns on
+  repeated failed runs, a growing backlog, a rising `given_up`, an `error`
+  row, or a status older than 3 h while digests are enabled. The brain
+  `.gitignore` template ignores `memory/episodic/**/_failed.jsonl*`.
+- Auto-recall hook skips: headless brainstack calls (`BRAINSTACK_HEADLESS=1`),
+  task notifications, and oversize prompts no longer reach the daemon.
+- Eval: `eval/real_prompt_eval.py` scores the production injection path on
+  real prompts against a private index of a brain copy, with a net-case
+  regression gate. It refuses live paths (including ambient `XDG_*` recall
+  dirs and `BRAIN_ROOT` / `BRAIN_HOME`), any source that resolves outside the
+  brain copy, and any symlink in the copy that points outside it.
+- Injection and rerank policies: `auto_recall_inject_policy` (`score`
+  default, or `rank`) and `auto_recall_rerank_policy` (`off` default, or
+  `shape`). Defaults are unchanged. `MEMORY.md`, `.trash`, and
+  `semantic/claims` never inject. A brain doc and a byte-identical imports
+  copy inject once, as the brain copy, with the pair's best scores. On an
+  equal score the brain copy ranks first.
+- Behavior notes: the hook now always sends an explicit `rerank` bool, so an
+  install whose daemon runs with `--rerank` and relies on reranking must set
+  `auto_recall_rerank_policy = "shape"`; `auto_recall_min_rerank` applies only
+  to reranked results. `x_k_gated_out` now also counts excluded and collapsed
+  docs. `digest_cli.py backfill --limit` now caps LLM attempts. See
+  `docs/operational-notes.md`.
+
 **Temporal validity + review-gated supersession for lessons (Phase 2).**
 
 - Schema: `lessons.jsonl` rows may carry `valid_from` / `valid_until` /

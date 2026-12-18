@@ -30,8 +30,13 @@ Architecture (matches the approved plan):
 
 One bad session must not break the run. Provider errors are caught
 per-session, logged with the session id, counted in the `failed`
-stat, and written to the failure ledger so the same content stops
-consuming the per-run budget after FAILURE_MAX_ATTEMPTS tries. A truly broken provider (no auth)
+stat, and written to the failure ledger (keyed by session id and
+content hash). Only content failures (the model's reply had no usable
+digest) count an attempt, so the same content stops consuming the
+per-run budget after FAILURE_MAX_ATTEMPTS tries. A systemic failure
+(CLI exit, timeout, unparseable CLI envelope, any other exception) is
+logged without an attempt and stops the run, so an outage can never
+give up a healthy session. A truly broken provider (no auth)
 raises ProviderNotAvailable before the loop starts so the user sees the
 fix-it text once, not 388 times.
 """
@@ -433,12 +438,18 @@ def _failed_path(brain_root: Path) -> Path:
     return brain_root / "memory" / "episodic" / "digests" / "_failed.jsonl"
 
 
-def _load_failures(brain_root: Path) -> dict[str, tuple[str, int]]:
-    """Return {session_id: (content_sha256, attempts)} from the failure
-    ledger, last row per session wins. Tolerates partial/missing files.
+def _load_failures(brain_root: Path) -> dict[tuple[str, str], int]:
+    """Return {(session_id, content_sha256): attempts} from the failure
+    ledger, last row per key wins. Tolerates partial/missing files.
+
+    Keyed by content as well as session id: two transcripts that share a
+    session id (a resumed session copied into another project dir) used
+    to reset each other's attempt counter and were never given up. Old
+    rows carry the same fields, so they read unchanged.
+
     The success sidecar loader never reads this file, so a failure row
     can never mark a session as digested."""
-    out: dict[str, tuple[str, int]] = {}
+    out: dict[tuple[str, str], int] = {}
     for e in _iter_jsonl_rows(_failed_path(brain_root)):
         sid = e.get("session_id")
         sha = e.get("content_sha256")
@@ -446,12 +457,31 @@ def _load_failures(brain_root: Path) -> dict[str, tuple[str, int]]:
         if (isinstance(sid, str) and isinstance(sha, str)
                 and isinstance(attempts, int)
                 and not isinstance(attempts, bool)):
-            out[sid] = (sha, attempts)
+            out[(sid, sha)] = attempts
     return out
 
 
 def _append_failure(brain_root: Path, entry: dict) -> None:
     _append_jsonl(_failed_path(brain_root), entry)
+
+
+# LLMError texts that blame the model's reply for THIS transcript (no
+# usable digest came back), from `_summarize_single` / `_summarize_chunks`
+# and the providers' schema retry. Everything else (CLI exit, timeout, an
+# unparseable CLI envelope, an unexpected exception) says nothing about
+# the transcript, so it must not count toward giving the session up.
+_CONTENT_FAILURE_MARKERS = (
+    "schema validation failed",
+    "returned no parsed digest",
+)
+
+
+def _is_content_failure(e: BaseException) -> bool:
+    """True when the failure is attributable to this session's content."""
+    if not isinstance(e, LLMError):
+        return False
+    text = str(e)
+    return any(m in text for m in _CONTENT_FAILURE_MARKERS)
 
 
 def _short_error(e: BaseException, *, with_type: bool) -> str:
@@ -718,8 +748,13 @@ def backfill(
     budget. Once the budget is exhausted, remaining not-yet-digested
     sessions are counted into `stats["pending"]` (a local parse, no LLM
     call) rather than silently dropped. `stats["budget_hit"]` is true
-    whenever any session is left pending at the end of the call, for
-    either reason (count or time)."""
+    when the count or time budget left any session pending.
+
+    Failures: a content failure (`_is_content_failure`) counts one
+    attempt for that (session id, content hash). Any other failure is
+    systemic: it is written to the ledger without an attempt, sets
+    `stats["systemic_failure"]`, and stops new LLM work for the rest of
+    the call (remaining sessions are counted as pending)."""
     brain_root = Path(brain_root)
     brain_root.mkdir(parents=True, exist_ok=True)
     if provider is None:
@@ -738,6 +773,7 @@ def backfill(
              "tokens_in_total": 0, "tokens_out_total": 0,
              "processed": 0, "pending": 0,
              "elapsed_s": 0.0, "budget_hit": False,
+             "systemic_failure": False,
              "lock_skipped": False}
 
     ep_path = brain_root / "memory" / "episodic" / "digests" \
@@ -757,10 +793,13 @@ def backfill(
         unparseable = 0
 
         def _record_failure(ns: NormalizedSession, source_path: Path,
-                            sha: str, error: str) -> None:
-            prev_sha, prev_attempts = failures.get(ns.session_id, ("", 0))
-            attempts = prev_attempts + 1 if prev_sha == sha else 1
-            failures[ns.session_id] = (sha, attempts)
+                            sha: str, error: str, *,
+                            systemic: bool) -> None:
+            key = (ns.session_id, sha)
+            attempts = failures.get(key, 0)
+            if not systemic:
+                attempts += 1
+            failures[key] = attempts
             try:
                 _append_failure(brain_root, {
                     "session_id": ns.session_id,
@@ -768,6 +807,7 @@ def backfill(
                     "content_sha256": sha,
                     "source_path": str(source_path),
                     "attempts": attempts,
+                    "systemic": systemic,
                     "last_error": error,
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                         time.gmtime()),
@@ -801,10 +841,15 @@ def backfill(
                 stats["headless_skipped"] += 1
                 return
             stats["discovered"] += 1
-            prev = failures.get(ns.session_id)
-            if (prev is not None and prev[0] == sha_before
-                    and prev[1] >= FAILURE_MAX_ATTEMPTS):
+            if (failures.get((ns.session_id, sha_before), 0)
+                    >= FAILURE_MAX_ATTEMPTS):
                 stats["given_up"] += 1
+                return
+
+            # A systemic failure earlier in this run (auth, outage,
+            # timeout) stopped new LLM work: the rest wait for next tick.
+            if stats["systemic_failure"]:
+                stats["pending"] += 1
                 return
 
             # This session is pending (not yet digested). Check the
@@ -813,10 +858,12 @@ def backfill(
             # (no kill mid-summarize, just a clean stop).
             if limit is not None and stats["processed"] >= limit:
                 stats["pending"] += 1
+                stats["budget_hit"] = True
                 return
             if (max_seconds is not None
                     and (time.monotonic() - start_ts) >= max_seconds):
                 stats["pending"] += 1
+                stats["budget_hit"] = True
                 return
 
             stats["processed"] += 1
@@ -825,22 +872,26 @@ def backfill(
                     digest = _summarize_single(ns, provider, brain_root)
                 else:
                     digest = _summarize_chunks(ns, provider, brain_root)
-            except LLMError as e:
-                stats["failed"] += 1
-                log(f"[{ns.source}] {ns.session_id} LLM FAIL: {e}")
-                _record_failure(ns, source_path, sha_before,
-                                _short_error(e, with_type=False))
-                return
             except Exception as e:
                 # Broad catch is intentional: per-session isolation is
                 # the contract. A malformed normalizer output, an
                 # unexpected provider exception, an OOM in the prompt
                 # builder: none of these should kill the loop.
                 stats["failed"] += 1
-                log(f"[{ns.source}] {ns.session_id} UNEXPECTED "
-                    f"{type(e).__name__}: {e}")
-                _record_failure(ns, source_path, sha_before,
-                                _short_error(e, with_type=True))
+                content = _is_content_failure(e)
+                kind = ("LLM FAIL" if isinstance(e, LLMError)
+                        else f"UNEXPECTED {type(e).__name__}")
+                log(f"[{ns.source}] {ns.session_id} {kind}: {e}")
+                _record_failure(
+                    ns, source_path, sha_before,
+                    _short_error(e, with_type=not isinstance(e, LLMError)),
+                    systemic=not content)
+                if not content:
+                    # Not this transcript's fault: do not count an
+                    # attempt, and stop starting new sessions this run.
+                    stats["systemic_failure"] = True
+                    log("systemic failure; stopping this run, the "
+                        "remaining sessions wait for the next tick")
                 return
 
             # Race detector: if the transcript file grew while we were
@@ -898,5 +949,4 @@ def backfill(
             log(f"skipped {unparseable} unparseable session file(s)")
 
     stats["elapsed_s"] = time.monotonic() - start_ts
-    stats["budget_hit"] = stats["pending"] > 0
     return stats

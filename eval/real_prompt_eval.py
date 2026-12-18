@@ -560,9 +560,29 @@ def compare_to_baseline(current: dict[str, Any], baseline: dict[str, Any]) -> di
 # isolation (KTD6)
 # ---------------------------------------------------------------------------
 
+# The shell's own recall locations, captured at import: before
+# `private_env` points these variables at the private dirs, so the live
+# list below always describes the user's real install.
+_AMBIENT_ENV: dict[str, str | None] = {
+    k: os.environ.get(k)
+    for k in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "BRAIN_ROOT", "BRAIN_HOME")
+}
+
+
 def live_paths() -> list[Path]:
+    """Every path the eval must never touch: the conventional defaults,
+    plus the recall dirs under an ambient XDG_CONFIG_HOME / XDG_CACHE_HOME
+    and an ambient BRAIN_ROOT / BRAIN_HOME, when those were set."""
     home = Path.home()
-    return [home / ".config" / "recall", home / ".cache" / "recall", home / ".agent"]
+    out = [home / ".config" / "recall", home / ".cache" / "recall", home / ".agent"]
+    env = _AMBIENT_ENV
+    for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+        if env.get(key):
+            out.append(Path(str(env[key])).expanduser() / "recall")
+    for key in ("BRAIN_ROOT", "BRAIN_HOME"):
+        if env.get(key):
+            out.append(Path(str(env[key])).expanduser())
+    return out
 
 
 def _real(p: Path | str) -> Path:
@@ -581,7 +601,9 @@ def check_isolation(brain_root: Path | str, xdg_config_home: Path | str,
     A path is live when it equals, contains, or sits inside a live path
     (after resolving symlinks). The recall dirs checked are the ones the
     retriever would actually use: `<xdg_config>/recall` and
-    `<xdg_cache>/recall`.
+    `<xdg_cache>/recall`. With `require_existing`, every source in the
+    private config must also resolve inside the brain copy, and no symlink
+    under the brain copy may resolve outside it.
     """
     live_list = [_real(p) for p in (live_paths() if live is None else live)]
     targets = {
@@ -602,6 +624,49 @@ def check_isolation(brain_root: Path | str, xdg_config_home: Path | str,
         raise EvalSafetyError(f"private recall config missing: {cfg_file} (run `setup` first)")
     if not Path(xdg_cache_home).is_dir():
         raise EvalSafetyError(f"private cache dir missing: {xdg_cache_home}")
+    try:
+        sources = json.loads(cfg_file.read_text(encoding="utf-8")).get("sources", [])
+    except (OSError, ValueError, AttributeError) as exc:
+        raise EvalSafetyError(f"private recall config unreadable: {cfg_file}: {exc}") from exc
+    check_sources_inside(brain_root, [str(s.get("path", "")) for s in sources
+                                      if isinstance(s, dict)])
+    check_no_escaping_symlinks(brain_root)
+
+
+def check_sources_inside(brain_root: Path | str, paths: Iterable[str]) -> None:
+    """Refuse unless every source path, fully resolved (`$BRAIN_ROOT`
+    already expanded, then `realpath`), sits inside the resolved brain copy.
+    `$BRAIN_ROOT/../x` and a symlink out of the copy both fail here."""
+    root = _real(brain_root)
+    for raw in paths:
+        resolved = _real(raw)
+        if not resolved.is_relative_to(root):
+            raise EvalSafetyError(
+                f"source path {raw!r} resolves to {resolved}, outside the brain copy "
+                f"{root}; refusing")
+
+
+def check_no_escaping_symlinks(brain_root: Path | str) -> None:
+    """Refuse when any symlink under the brain copy resolves outside it.
+    One walk, no symlinks followed. `.git` is skipped: recall never reads
+    it, and walking its object store is the slow part of a brain copy."""
+    root = _real(brain_root)
+    stack = [str(root)]
+    while stack:
+        top = stack.pop()
+        try:
+            entries = list(os.scandir(top))
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_symlink():
+                target = _real(e.path)
+                if not target.is_relative_to(root):
+                    raise EvalSafetyError(
+                        f"symlink {e.path} resolves to {target}, outside the brain copy "
+                        f"{root}; refusing")
+            elif e.is_dir(follow_symlinks=False) and e.name != ".git":
+                stack.append(e.path)
 
 
 @contextlib.contextmanager
@@ -836,6 +901,7 @@ def write_private_config(brain_root: Path, xdg_config_home: Path,
             s = dict(s)
             s["path"] = raw.replace("${BRAIN_ROOT}", brain).replace("$BRAIN_ROOT", brain)
             sources.append(s)
+        check_sources_inside(brain, [s["path"] for s in sources])
         data: dict[str, Any] = {"sources": sources}
         for key in ("ranking", "auto_recall", "default_k"):
             if key in ref:

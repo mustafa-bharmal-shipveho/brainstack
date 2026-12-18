@@ -21,7 +21,8 @@ Subcommands:
         have elapsed, so a busy hour with many new sessions can't blow
         past the LaunchAgent's own timeout. Prints a
         `digests: processed=P pending=Q elapsed_s=E budget_hit=<bool>
-        failed=F given_up=G` summary line for the log and writes the same
+        failed=F given_up=G systemic_failure=<bool>` summary line for
+        the log and writes the same
         numbers, plus run-over-run history, to
         `<brain>/runtime/digest_status.json`.
         Defaults: --limit 3, --max-seconds 1500, --since-days 60,
@@ -188,12 +189,36 @@ def _print_run_counts(stats: dict) -> None:
     print(f"headless skipped: {stats['headless_skipped']}")
 
 
+def _write_unavailable_status(brain_root: Path, error: str) -> None:
+    """Status row for a run that could not start (no LLM provider), so
+    `recall health` sees the outage instead of a stale last-good row.
+    `pending` and `given_up` keep the previous run's values: nothing was
+    counted this run."""
+    prev: dict = {}
+    try:
+        loaded = json.loads(
+            (brain_root / "runtime" / "digest_status.json").read_text())
+        if isinstance(loaded, dict):
+            prev = loaded
+    except (OSError, ValueError):
+        pass
+
+    def _prev_int(key: str) -> int:
+        v = prev.get(key)
+        return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+    _write_digest_status(brain_root, {
+        "processed": 0, "pending": _prev_int("pending"), "elapsed_s": 0.0,
+        "budget_hit": False, "failed": 0, "digests_written": 0,
+        "given_up": _prev_int("given_up"),
+    }, error=error)
+
+
 def _cmd_incremental(args) -> int:
     """Bounded incremental digest run for the hourly LaunchAgent.
 
-    Unlike `backfill --limit N` (which caps total DISCOVERED sessions,
-    including free idempotent skips), this caps the number of sessions
-    actually PROCESSED (LLM calls made) and stops cleanly once
+    Like `backfill --limit N`, this caps the number of sessions actually
+    PROCESSED (LLM attempts made); it also stops cleanly once
     `--max-seconds` elapses, rather than running until the LaunchAgent's
     own timeout kills the process mid-summarize. Progress is
     sidecar-idempotent either way, so a bounded run never loses work —
@@ -204,6 +229,7 @@ def _cmd_incremental(args) -> int:
         provider = resolve_provider(args.provider)
     except (ValueError, ProviderNotAvailable) as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        _write_unavailable_status(brain, str(e))
         return 2
 
     print(f"using provider: {provider.name} "
@@ -224,6 +250,7 @@ def _cmd_incremental(args) -> int:
         )
     except ProviderNotAvailable as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        _write_unavailable_status(brain, str(e))
         return 2
 
     if stats.get("lock_skipped"):
@@ -241,7 +268,8 @@ def _cmd_incremental(args) -> int:
         f"elapsed_s={stats['elapsed_s']:.1f} "
         f"budget_hit={stats['budget_hit']} "
         f"failed={stats['failed']} "
-        f"given_up={stats['given_up']}"
+        f"given_up={stats['given_up']} "
+        f"systemic_failure={stats.get('systemic_failure', False)}"
     )
     _write_digest_status(brain, stats)
     # Exit 0 even when every attempt failed: a completed bounded run is
@@ -250,7 +278,8 @@ def _cmd_incremental(args) -> int:
     return 0
 
 
-def _write_digest_status(brain_root: Path, stats: dict) -> None:
+def _write_digest_status(brain_root: Path, stats: dict, *,
+                         error: str | None = None) -> None:
     """Write `runtime/digest_status.json`, the digest step's
     machine-readable receipt, read by the `digest_backlog` health check.
 
@@ -258,8 +287,16 @@ def _write_digest_status(brain_root: Path, stats: dict) -> None:
     original keys, same meaning), plus `written`, `failed`, `given_up`,
     `consecutive_failed_runs` (runs in a row that attempted at least one
     session and wrote no digest; carried forward from the previous
-    status), and `previous_pending` (`pending` of the previous run, or
-    null when there was no readable previous status).
+    status), `previous_pending` (`pending` of the previous run, or
+    null when there was no readable previous status), `previous_given_up`
+    (same, for `given_up`), and `systemic_failure` (the run stopped on a
+    failure that was not the transcript's fault: auth, outage, timeout).
+    A systemic run counts toward `consecutive_failed_runs` even when it
+    wrote a digest before it stopped.
+
+    `error`, when present, says the run could not start at all (no LLM
+    provider). Such a row carries `processed=0`, keeps the previous
+    `pending`, and counts as a failed run.
 
     Written here rather than by the hourly wrapper: this is where the
     numbers live. The wrapper used to scrape them back out of the
@@ -281,23 +318,31 @@ def _write_digest_status(brain_root: Path, stats: dict) -> None:
 
     prev_runs = _as_int(prev.get("consecutive_failed_runs", 0), 0)
     prev_pending = _as_int(prev.get("pending"), None)
+    prev_given_up = _as_int(prev.get("given_up"), None)
     failed = int(stats.get("failed", 0))
     written = int(stats.get("digests_written", 0))
-    failed_run = failed > 0 and written == 0
+    systemic = bool(stats.get("systemic_failure", False))
+    failed_run = (failed > 0 and written == 0) or systemic \
+        or error is not None
+    row = {
+        "ts": datetime.datetime.now(datetime.timezone.utc)
+              .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "processed": int(stats["processed"]),
+        "pending": int(stats["pending"]),
+        "elapsed_s": round(float(stats["elapsed_s"]), 1),
+        "budget_hit": bool(stats["budget_hit"]),
+        "written": written,
+        "failed": failed,
+        "given_up": int(stats.get("given_up", 0)),
+        "consecutive_failed_runs": prev_runs + 1 if failed_run else 0,
+        "previous_pending": prev_pending,
+        "previous_given_up": prev_given_up,
+        "systemic_failure": systemic,
+    }
+    if error is not None:
+        row["error"] = error
     try:
-        atomic_write_json(status_path, {
-            "ts": datetime.datetime.now(datetime.timezone.utc)
-                  .strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "processed": int(stats["processed"]),
-            "pending": int(stats["pending"]),
-            "elapsed_s": round(float(stats["elapsed_s"]), 1),
-            "budget_hit": bool(stats["budget_hit"]),
-            "written": written,
-            "failed": failed,
-            "given_up": int(stats.get("given_up", 0)),
-            "consecutive_failed_runs": prev_runs + 1 if failed_run else 0,
-            "previous_pending": prev_pending,
-        })
+        atomic_write_json(status_path, row)
     except Exception as e:  # pragma: no cover — best-effort receipt
         print(f"WARN: failed to write digest_status.json: {e}",
               file=sys.stderr)

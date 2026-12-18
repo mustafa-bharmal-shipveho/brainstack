@@ -515,6 +515,122 @@ class TestIsolation:
         assert rc == 2
 
 
+class TestAmbientLivePaths:
+    """The live list also holds what the shell had set before the eval ran:
+    a user whose live recall lives under a custom XDG dir or BRAIN_ROOT is
+    protected the same as one on the conventional defaults."""
+
+    def test_ambient_env_captured_at_import(self):
+        assert set(rpe._AMBIENT_ENV) == {
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "BRAIN_ROOT", "BRAIN_HOME"}
+
+    def test_live_paths_include_ambient_dirs(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rpe, "_AMBIENT_ENV", {
+            "XDG_CONFIG_HOME": str(tmp_path / "xc"),
+            "XDG_CACHE_HOME": str(tmp_path / "xk"),
+            "BRAIN_ROOT": str(tmp_path / "br"),
+            "BRAIN_HOME": str(tmp_path / "bh"),
+        })
+        live = rpe.live_paths()
+        for p in (tmp_path / "xc" / "recall", tmp_path / "xk" / "recall",
+                  tmp_path / "br", tmp_path / "bh",
+                  Path.home() / ".agent", Path.home() / ".config" / "recall"):
+            assert p in live
+
+    def test_unset_ambient_vars_add_nothing(self, monkeypatch):
+        monkeypatch.setattr(rpe, "_AMBIENT_ENV", {
+            "XDG_CONFIG_HOME": None, "XDG_CACHE_HOME": "",
+            "BRAIN_ROOT": None, "BRAIN_HOME": None})
+        assert len(rpe.live_paths()) == 3
+
+    @pytest.mark.parametrize("which", ["config", "cache"])
+    def test_ambient_xdg_dir_as_private_dir_refused(self, tmp_path, monkeypatch, which):
+        env = _private_env(tmp_path)
+        key = {"config": "XDG_CONFIG_HOME", "cache": "XDG_CACHE_HOME"}[which]
+        monkeypatch.setattr(rpe, "_AMBIENT_ENV", {key: str(env[which])})
+        with pytest.raises(rpe.EvalSafetyError, match="live"):
+            rpe.check_isolation(env["brain"], env["config"], env["cache"])
+
+    def test_ambient_brain_root_as_brain_copy_refused(self, tmp_path, monkeypatch):
+        env = _private_env(tmp_path)
+        monkeypatch.setattr(rpe, "_AMBIENT_ENV", {"BRAIN_ROOT": str(env["brain"])})
+        with pytest.raises(rpe.EvalSafetyError, match="live"):
+            rpe.check_isolation(env["brain"], env["config"], env["cache"])
+
+
+class TestBrainContainment:
+    def _ref(self, tmp_path: Path, path: str) -> Path:
+        ref = tmp_path / "ref-config.json"
+        ref.write_text(json.dumps({"sources": [{"name": "x", "path": path}]}),
+                       encoding="utf-8")
+        return ref
+
+    def test_source_inside_brain_copy_is_written(self, tmp_path):
+        env = _private_env(tmp_path)
+        cfg = rpe.write_private_config(
+            env["brain"], env["config"], self._ref(tmp_path, "$BRAIN_ROOT/memory"))
+        data = json.loads(cfg.read_text())
+        assert data["sources"][0]["path"] == f"{os.path.realpath(env['brain'])}/memory"
+
+    @pytest.mark.parametrize("raw", ["$BRAIN_ROOT/../x", "${BRAIN_ROOT}/memory/../../x",
+                                     "$BRAIN_ROOT/../brain-copy-sibling"])
+    def test_source_escaping_brain_copy_refused(self, tmp_path, raw):
+        env = _private_env(tmp_path)
+        cfg_file = env["config"] / "recall" / "config.json"
+        before = cfg_file.read_text()
+        with pytest.raises(rpe.EvalSafetyError, match="outside the brain copy"):
+            rpe.write_private_config(env["brain"], env["config"], self._ref(tmp_path, raw))
+        assert cfg_file.read_text() == before, "nothing is written on refusal"
+
+    def test_source_through_symlink_escaping_refused(self, tmp_path):
+        env = _private_env(tmp_path)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (env["brain"] / "linked").symlink_to(outside)
+        with pytest.raises(rpe.EvalSafetyError, match="outside the brain copy"):
+            rpe.write_private_config(env["brain"], env["config"],
+                                     self._ref(tmp_path, "$BRAIN_ROOT/linked"))
+
+    def test_symlinked_memory_dir_pointing_outside_refused(self, tmp_path):
+        env = _private_env(tmp_path)
+        outside = tmp_path / "live-memory"
+        outside.mkdir()
+        (env["brain"] / "memory").rmdir()
+        (env["brain"] / "memory").symlink_to(outside)
+        with pytest.raises(rpe.EvalSafetyError, match="symlink"):
+            rpe.check_isolation(env["brain"], env["config"], env["cache"], live=[])
+
+    def test_nested_symlinked_file_pointing_outside_refused(self, tmp_path):
+        env = _private_env(tmp_path)
+        secret = tmp_path / "secret.md"
+        secret.write_text("x")
+        deep = env["brain"] / "memory" / "a" / "b"
+        deep.mkdir(parents=True)
+        (deep / "note.md").symlink_to(secret)
+        with pytest.raises(rpe.EvalSafetyError, match="symlink"):
+            rpe.check_isolation(env["brain"], env["config"], env["cache"], live=[])
+
+    def test_symlink_inside_brain_copy_is_fine(self, tmp_path):
+        env = _private_env(tmp_path)
+        (env["brain"] / "memory" / "real.md").write_text("x")
+        (env["brain"] / "memory" / "alias.md").symlink_to(env["brain"] / "memory" / "real.md")
+        rpe.check_isolation(env["brain"], env["config"], env["cache"], live=[])
+
+    def test_hand_edited_config_escaping_brain_refused_at_run(self, tmp_path):
+        env = _private_env(tmp_path)
+        (env["config"] / "recall" / "config.json").write_text(json.dumps(
+            {"sources": [{"name": "x", "path": str(tmp_path / "elsewhere")}]}))
+        with pytest.raises(rpe.EvalSafetyError, match="outside the brain copy"):
+            rpe.check_isolation(env["brain"], env["config"], env["cache"], live=[])
+
+    def test_setup_refuses_escaping_source(self, tmp_path):
+        env = _private_env(tmp_path)
+        rc = rpe.main(["setup", "--brain-copy", str(env["brain"]),
+                       "--xdg-config", str(env["config"]), "--xdg-cache", str(env["cache"]),
+                       "--from-config", str(self._ref(tmp_path, "$BRAIN_ROOT/../x"))])
+        assert rc == 2
+
+
 # ---------------------------------------------------------------------------
 # private case store
 # ---------------------------------------------------------------------------

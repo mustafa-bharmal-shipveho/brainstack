@@ -560,3 +560,222 @@ def test_two_failed_cli_runs_turn_health_warn(cli_mod, tmp_path, monkeypatch,
     assert res.status == "WARN"
     assert "failed=1" in res.evidence
     assert "consecutive_failed_runs=2" in res.evidence
+
+
+# ---------------------------------------------------------------------------
+# 6. Systemic vs content failures, and per-content ledger keys
+# ---------------------------------------------------------------------------
+
+class _OutageProvider:
+    """Raises a systemic LLMError (CLI exit / timeout / bad envelope) for
+    every call, like an expired token or a network outage would. Records
+    the session ids it was asked about."""
+    name = "fake"
+    default_model = "fake-1"
+
+    def __init__(self, message: str = "claude -p exit=1: 401 auth expired"):
+        self.message = message
+        self.seen: list[str] = []
+
+    def is_available(self):
+        return (True, "")
+
+    def invoke(self, system, prompt, *, model=None, json_schema=None,
+               max_budget_usd=0.10, timeout_s=60):
+        m = re.search(r"Session id: (\S+)", prompt)
+        self.seen.append(m.group(1) if m else "?")
+        from llm_providers.base import LLMError
+        raise LLMError(self.message)
+
+
+class TestSystemicFailures:
+    @pytest.mark.parametrize("message", [
+        "claude -p exit=1: 401 auth expired",
+        "claude -p timeout after 180s",
+        "claude -p returned non-JSON envelope: <html>",
+        "codex exec exit=2: network down",
+    ])
+    def test_systemic_failure_never_gives_a_session_up(
+            self, adapter_mod, tmp_path, message):
+        brain = tmp_path / "brain"
+        projects = tmp_path / "projects"
+        _claude_session(projects / "p", "s-healthy")
+        provider = _OutageProvider(message)
+        ticks = [adapter_mod.backfill(
+            brain_root=brain, projects_root=projects, codex_root=None,
+            provider=provider, limit=3) for _ in range(5)]
+
+        assert provider.seen.count("s-healthy") == 5
+        assert all(t["given_up"] == 0 for t in ticks)
+        assert all(t["systemic_failure"] for t in ticks)
+        rows = _ledger_rows(brain)
+        assert len(rows) == 5, "every systemic failure still gets a row"
+        assert all(r["attempts"] == 0 for r in rows)
+        assert all(r["systemic"] is True for r in rows)
+
+        # Once the outage ends the session digests normally.
+        ok = adapter_mod.backfill(
+            brain_root=brain, projects_root=projects, codex_root=None,
+            provider=_SelectiveProvider(), limit=3)
+        assert ok["digests_written"] == 1
+        assert ok["systemic_failure"] is False
+
+    def test_content_failure_still_gives_up_after_three(
+            self, adapter_mod, tmp_path):
+        brain = tmp_path / "brain"
+        projects = tmp_path / "projects"
+        _claude_session(projects / "p", "s-bad")
+        provider = _SelectiveProvider(fail_ids={"s-bad"})
+        ticks = [adapter_mod.backfill(
+            brain_root=brain, projects_root=projects, codex_root=None,
+            provider=provider) for _ in range(4)]
+        assert provider.seen.count("s-bad") == 3
+        assert ticks[3]["given_up"] == 1
+        assert not any(t["systemic_failure"] for t in ticks)
+        assert [r["attempts"] for r in _ledger_rows(brain)] == [1, 2, 3]
+
+    def test_no_parsed_digest_is_a_content_failure(self, adapter_mod):
+        from llm_providers.base import LLMError
+        assert adapter_mod._is_content_failure(
+            LLMError("provider returned no parsed digest"))
+        assert adapter_mod._is_content_failure(
+            LLMError("chunk 2 returned no parsed digest"))
+        assert adapter_mod._is_content_failure(
+            LLMError("codex schema validation failed after retry; x"))
+        assert not adapter_mod._is_content_failure(
+            LLMError("claude -p exit=1: boom"))
+        assert not adapter_mod._is_content_failure(RuntimeError("boom"))
+
+    def test_systemic_failure_stops_the_tick_after_one_attempt(
+            self, adapter_mod, tmp_path):
+        brain = tmp_path / "brain"
+        projects = tmp_path / "projects"
+        for i in range(3):
+            _claude_session(projects / "p", f"s-{i}", age_s=2 * 3600 + i)
+        provider = _OutageProvider()
+        s = adapter_mod.backfill(
+            brain_root=brain, projects_root=projects, codex_root=None,
+            provider=provider, limit=3)
+        assert provider.seen == ["s-0"]
+        assert s["processed"] == 1
+        assert s["failed"] == 1
+        assert s["systemic_failure"] is True
+        # The rest are still owed a digest: pending, not dropped.
+        assert s["pending"] == 2
+
+    def test_systemic_run_after_a_success_counts_as_failed_run(
+            self, cli_mod, tmp_path, monkeypatch, capsys):
+        brain = tmp_path / "brain"
+        projects = tmp_path / "projects"
+        _claude_session(projects / "p", "s-ok", age_s=2 * 3600)
+        _claude_session(projects / "p", "s-out", age_s=3 * 3600)
+
+        class _OkThenOutage(_SelectiveProvider):
+            def invoke(self, system, prompt, **kw):
+                if "Session id: s-out" in prompt:
+                    from llm_providers.base import LLMError
+                    raise LLMError("claude -p timeout after 180s")
+                return super().invoke(system, prompt, **kw)
+
+        TestStatusHistory._patch(None, monkeypatch, cli_mod, brain,
+                                 projects, _OkThenOutage())
+        assert cli_mod.main(["incremental"]) == 0
+        st = json.loads(
+            (brain / "runtime" / "digest_status.json").read_text())
+        assert st["written"] == 1
+        assert st["systemic_failure"] is True
+        assert st["consecutive_failed_runs"] == 1
+
+
+class TestLedgerKeyedByContent:
+    def test_two_transcripts_sharing_a_session_id_both_give_up(
+            self, adapter_mod, tmp_path):
+        """Two files with the same session id and different content
+        (a resumed session copied into another project dir). Keyed by
+        session id alone, each failure reset the other's counter and
+        neither was ever given up."""
+        brain = tmp_path / "brain"
+        projects = tmp_path / "projects"
+        _claude_session(projects / "p1", "dup", first_user="first copy",
+                        age_s=2 * 3600)
+        _claude_session(projects / "p2", "dup", first_user="second copy",
+                        age_s=3 * 3600)
+        provider = _SelectiveProvider(fail_ids={"dup"})
+        ticks = [adapter_mod.backfill(
+            brain_root=brain, projects_root=projects, codex_root=None,
+            provider=provider) for _ in range(4)]
+        assert provider.seen.count("dup") == 6
+        assert ticks[3]["given_up"] == 2
+        assert ticks[3]["processed"] == 0
+
+    def test_old_ledger_rows_still_read(self, adapter_mod, tmp_path):
+        brain = tmp_path / "brain"
+        p = adapter_mod._failed_path(brain)
+        p.parent.mkdir(parents=True)
+        p.write_text(
+            json.dumps({"session_id": "s", "content_sha256": "abc",
+                        "attempts": 3}) + "\n"
+            + "{torn\n"
+            + json.dumps({"session_id": "s", "content_sha256": "def",
+                          "attempts": 1}) + "\n")
+        f = adapter_mod._load_failures(brain)
+        assert f[("s", "abc")] == 3
+        assert f[("s", "def")] == 1
+
+
+class TestUnavailableAndGivenUpStatus:
+    def test_provider_unavailable_writes_error_row_and_health_warns(
+            self, cli_mod, tmp_path, monkeypatch, capsys):
+        from datetime import datetime, timezone
+
+        from llm_providers.base import ProviderNotAvailable
+        from recall import health
+
+        brain = tmp_path / "brain"
+        (brain / "runtime").mkdir(parents=True)
+        (brain / "runtime" / "digest_status.json").write_text(json.dumps({
+            "ts": "2026-01-01T00:00:00Z", "processed": 3, "pending": 7,
+            "elapsed_s": 1.0, "budget_hit": True, "given_up": 2,
+            "consecutive_failed_runs": 0}))
+        monkeypatch.setattr(cli_mod, "_brain_root", lambda: brain)
+
+        def _unavailable(*a, **k):
+            raise ProviderNotAvailable({"claude-code": "not logged in"})
+        monkeypatch.setattr(cli_mod, "resolve_provider", _unavailable)
+
+        assert cli_mod.main(["incremental"]) == 2
+        st = json.loads(
+            (brain / "runtime" / "digest_status.json").read_text())
+        assert "not logged in" in st["error"]
+        assert st["processed"] == 0
+        assert st["pending"] == 7, "pending is carried, not reset to 0"
+        assert st["given_up"] == 2
+        assert st["consecutive_failed_runs"] == 1
+        assert st["ts"] != "2026-01-01T00:00:00Z"
+
+        env = health.HealthEnv(
+            brain_root=brain, home=tmp_path, cwd=tmp_path,
+            now=datetime.now(timezone.utc), platform="darwin",
+            run=lambda argv: (1, "", ""), connect_unix=lambda p, t: False)
+        res = health.check_digest_backlog(env)
+        assert res.status == "WARN"
+        assert "not logged in" in res.evidence
+
+    def test_previous_given_up_carried_forward(self, cli_mod, tmp_path,
+                                               monkeypatch, capsys):
+        brain = tmp_path / "brain"
+        projects = tmp_path / "projects"
+        _claude_session(projects / "p", "s-bad")
+        TestStatusHistory._patch(None, monkeypatch, cli_mod, brain,
+                                 projects,
+                                 _SelectiveProvider(fail_ids={"s-bad"}))
+        for _ in range(4):
+            cli_mod.main(["incremental"])
+        st = json.loads(
+            (brain / "runtime" / "digest_status.json").read_text())
+        assert st["given_up"] == 1
+        assert st["previous_given_up"] == 0
+        cli_mod.main(["incremental"])
+        st = json.loads(
+            (brain / "runtime" / "digest_status.json").read_text())
+        assert st["previous_given_up"] == 1

@@ -50,7 +50,7 @@ no `launchctl`, no network and no sockets. See `tests/recall/test_health.py`.
 | `large_tracked_files` | Any tracked file over 50 MB fails. Lists the three largest so the line stays readable in a banner. | `git ls-files -z` + `stat` |
 | `log_sizes` | Any `runtime/logs/events.log*.jsonl` or `memory/episodic/**/AGENT_LEARNINGS*.jsonl` over 20 MB warns. Rolled files count. | Filesystem |
 | `dream_cycle` | Prefers `runtime/dream_status.json`, falls back to `dream.log`'s mtime and last `dream cycle:` line. Older than 36 h fails; `llm_errors` containing `provider_unavailable` fails; other `llm_errors` warn. Neither file skips. | JSON / log text |
-| `digest_backlog` | Reads `runtime/digest_status.json`. Warns when `consecutive_failed_runs` is 2 or more (hourly runs in a row that attempted sessions and wrote no digest), or when `pending` grew since the previous run and is at least 100. The fix points at `last_error` in `memory/episodic/digests/_failed.jsonl`. No status file skips. | JSON |
+| `digest_backlog` | Reads `runtime/digest_status.json`. Warns when the row carries `error` (the run could not start, for example no LLM provider); when digests are enabled (`<brain>/.digests-enabled`) and the row is older than 3 h (the hourly job stopped); when `consecutive_failed_runs` is 2 or more (hourly runs in a row that wrote no digest or stopped on a systemic failure); when `given_up` rose since the previous run; or when `pending` grew since the previous run and is at least 100. The fix points at `last_error` in `memory/episodic/digests/_failed.jsonl`. No status file skips. | JSON + marker file |
 | `drift` | Loads `check_freshness.detect_drift` from the repo pinned in `<brain>/.brainstack-repo-path` (or the checkout `recall` was installed from) and warns with its summary. No repo skips. | `check_freshness` |
 | `auto_recall_config` | Only runs when the global `runtime/pyproject.toml` sets `enable_auto_recall = true`. Fails when the config resolved from the current directory turns it back off, naming the shadowing file. | `tomllib` + `RuntimeConfig.load()` |
 | `daemon` | Configured (plist or socket present) and the socket refuses a connection fails. Not configured skips. | Injected AF_UNIX connect |
@@ -168,25 +168,47 @@ skipped and never counted as pending. So is a headless Codex rollout (session
 originator `codex_exec`, for example a scripted review).
 
 A failed digest is recorded in `memory/episodic/digests/_failed.jsonl`, next to
-the success sidecar `_imported.jsonl`. One row per attempt: `session_id`,
-`source`, `content_sha256`, `source_path`, `attempts`, `last_error` (truncated
-to 300 characters, no prompt content), `ts`. The last row per session wins.
-After 3 failed attempts on the same content hash the session is given up: it is
-counted as `given_up`, not retried, and not counted as pending. When the
-transcript changes, its hash changes and the count starts again. The success
-sidecar loader never reads the ledger. To retry a given-up session by hand,
-delete its rows from `_failed.jsonl`. Attempts, failed or not, count against
-`--limit`.
+the success sidecar `_imported.jsonl`. One row per failure: `session_id`,
+`source`, `content_sha256`, `source_path`, `attempts`, `systemic`,
+`last_error` (truncated to 300 characters, no prompt content), `ts`. The ledger
+is keyed by session id AND content hash, and the last row per key wins, so two
+transcripts that share a session id (a resumed session copied into another
+project dir) keep separate counts. Rows written before the `systemic` field
+existed read unchanged.
 
-The summary line appends `failed=F given_up=G` after the original fields.
-`runtime/digest_status.json` keeps `ts`, `processed`, `pending`, `elapsed_s`,
-and `budget_hit` with their old meaning and adds `written`, `failed`,
-`given_up`, `consecutive_failed_runs` (carried from the previous status: runs
-in a row with at least one failure and no digest written), and
-`previous_pending` (the previous run's `pending`, or null). The
-`digest_backlog` health check reads it. A run that finds another run holding
-the lock prints a skip line and leaves the status file alone. The command
-still exits 0 when every attempt failed; `recall health` is the alarm.
+Failures come in two kinds:
+
+- **Content failures** count an attempt. These are the failures that blame the
+  model's reply for this transcript: schema validation failed after the retry,
+  or no parsed digest came back. After 3 content failures on the same content
+  hash the session is given up: it is counted as `given_up`, not retried, and
+  not counted as pending. When the transcript changes, its hash changes and the
+  count starts again.
+- **Systemic failures** are everything else: a non-zero CLI exit (expired
+  auth, rate limit, network), a timeout, a CLI envelope that is not JSON, or
+  any unexpected exception. They write a ledger row with `systemic: true` and
+  do NOT count an attempt, so an outage can never give up a healthy session.
+  The first systemic failure also stops the run: the remaining sessions are
+  counted as pending and wait for the next tick, instead of burning the budget
+  on calls that will fail the same way.
+
+The success sidecar loader never reads the ledger. To retry a given-up session
+by hand, delete its rows from `_failed.jsonl`. Attempts, failed or not, count
+against `--limit`, on both `incremental` and `backfill`.
+
+The summary line appends `failed=F given_up=G systemic_failure=<bool>` after
+the original fields. `runtime/digest_status.json` keeps `ts`, `processed`,
+`pending`, `elapsed_s`, and `budget_hit` with their old meaning and adds
+`written`, `failed`, `given_up`, `consecutive_failed_runs` (carried from the
+previous status: runs in a row with at least one failure and no digest
+written, or that stopped on a systemic failure), `previous_pending` and
+`previous_given_up` (the previous run's values, or null), and
+`systemic_failure`. When the run cannot start at all (no LLM provider, exit 2),
+it still writes a row: `processed=0`, the previous `pending` and `given_up`,
+and an `error` field with the reason. The `digest_backlog` health check reads
+it. A run that finds another run holding the lock prints a skip line and
+leaves the status file alone. The command still exits 0 when every attempt
+failed; `recall health` is the alarm.
 
 ## Auto-recall
 
@@ -213,9 +235,14 @@ then the per-session dedup store.
   `**/semantic/claims/**` are dropped before any gate, so they never take a
   slot from a real doc.
 - **Brain/imports copies.** When a `brain` doc and an `imports` doc share a
-  file stem, only the brain copy injects, in the better of the two slots.
-  Two same-stem docs from the same source both stay. On an equal score,
-  `recall query` and auto-recall both rank the brain copy first.
+  file stem AND their files are byte-identical (sha256 of the file bytes,
+  read only for stem matches), only the brain copy injects. It takes the
+  better of the two slots, and the higher `score` and higher rerank score of
+  the pair, so collapsing never drops a doc that would have passed
+  `auto_recall_min_score` or `auto_recall_min_rerank`. When the contents
+  differ, or either file cannot be read, both stay. Two same-stem docs from
+  the same source both stay. On an equal score, `recall query` and
+  auto-recall both rank the brain copy first.
 - **`auto_recall_inject_policy`** (`score` default, or `rank`), with
   `auto_recall_rank_top` (2) and `auto_recall_rank_ratio` (0.8). `rank`
   injects the top N in retriever order, plus one more only when its RRF
@@ -231,6 +258,22 @@ then the per-session dedup store.
 
 The block header and the `## <path> (score X.XX)` lines do not change under
 any policy; `recall/utilization.py` parses them.
+
+**Upgrade notes.**
+
+- The hook now always sends an explicit `rerank` bool, and with the default
+  `auto_recall_rerank_policy = "off"` that bool is false. Before, it sent
+  nothing and a daemon started with `--rerank` reranked every request. An
+  install that runs the daemon with `--rerank` and relies on reranking must
+  set `auto_recall_rerank_policy = "shape"`, or its prompts stop being
+  reranked. `auto_recall_min_rerank` applies only to reranked results: an
+  unranked result (no rerank score) always passes that gate.
+- The `x_k_gated_out` telemetry field now also counts docs dropped by the
+  never-inject paths and by the brain/imports collapse, not only the score
+  gates. Compare it across this change with care.
+- `digest_cli.py backfill --limit N` now caps LLM attempts (sessions actually
+  summarized). Already-digested and given-up sessions no longer count against
+  it.
 
 Choose these values with the real-prompt eval against a brain copy, never
 on the live brain: `make eval-real EVAL_ARGS="--split train --set

@@ -1401,30 +1401,101 @@ class TestInjectPolicyU5:
         assert docs == [("/brain/memory/a.md", "0.90"), ("/brain/memory/b.md", "0.80")]
 
 
+def _doc(path: Path, text: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return str(path)
+
+
+def _pair(root: Path, stem: str, imports_text: str, brain_text: str) -> tuple[str, str]:
+    """An imports copy and a brain copy of `<stem>.md`, as real files."""
+    return (_doc(root / "agent/imports/b" / f"{stem}.md", imports_text),
+            _doc(root / "agent/memory/a" / f"{stem}.md", brain_text))
+
+
+def build_recall_block_for(results, **kwargs):
+    from runtime.adapters.claude_code.auto_recall import build_recall_block
+    kwargs.setdefault("k", 10)
+    kwargs.setdefault("budget_tokens", 100_000)
+    return build_recall_block("q", _FakeRetriever(results=results), **kwargs)
+
+
 @pytest.mark.parametrize("policy", ["score", "rank"])
 class TestExclusionsAndCollapseU5:
-    def test_brain_and_imports_same_stem_inject_once_as_brain(self, policy):
+    # The collapse reads the two files and compares their bytes, so these
+    # tests write real files. (Before the content check, fake paths were
+    # enough: the collapse keyed on the stem alone.)
+
+    def test_brain_and_imports_same_stem_inject_once_as_brain(self, policy, tmp_path):
+        imp, brain = _pair(tmp_path, "foo", "same text\n", "same text\n")
+        bar = _doc(tmp_path / "agent/memory/a/bar.md", "bar\n")
         results = [
-            _r("/agent/imports/b/foo.md", 0.8, source="imports"),
-            _r("/agent/memory/a/foo.md", 0.8, source="brain"),
-            _r("/agent/memory/a/bar.md", 0.5, source="brain"),
+            _r(imp, 0.8, source="imports"),
+            _r(brain, 0.8, source="brain"),
+            _r(bar, 0.5, source="brain"),
         ]
         paths = _injected_paths(results, inject_policy=policy)
-        assert paths[0] == "/agent/memory/a/foo.md"
-        assert "/agent/imports/b/foo.md" not in paths
-        assert paths.count("/agent/memory/a/foo.md") == 1
+        assert paths[0] == brain
+        assert imp not in paths
+        assert paths.count(brain) == 1
 
-    def test_brain_copy_takes_the_better_slot(self, policy):
+    def test_brain_copy_takes_the_better_slot(self, policy, tmp_path):
         """The imports copy ranked first, the brain copy third. Under the
         rank policy the brain copy would be cut if it kept slot 3."""
+        imp, brain = _pair(tmp_path, "foo", "same text\n", "same text\n")
+        other = _doc(tmp_path / "agent/memory/a/other.md", "other\n")
         results = [
-            _r("/agent/imports/b/foo.md", 0.9, source="imports"),
-            _r("/agent/memory/a/other.md", 0.6, source="brain"),
-            _r("/agent/memory/a/foo.md", 0.55, source="brain"),
+            _r(imp, 0.9, source="imports"),
+            _r(other, 0.6, source="brain"),
+            _r(brain, 0.55, source="brain"),
         ]
         paths = _injected_paths(results, inject_policy=policy, rank_top=1, rank_ratio=0.99)
-        assert paths[0] == "/agent/memory/a/foo.md"
-        assert "/agent/imports/b/foo.md" not in paths
+        assert paths[0] == brain
+        assert imp not in paths
+
+    def test_collapsed_brain_copy_keeps_the_pair_max_score(self, policy, tmp_path):
+        """Reproduction: the imports copy scores 0.74, the brain copy 0.66,
+        floor 0.70. Collapsing first and keeping the brain copy's own score
+        dropped a doc that would have passed the floor."""
+        from runtime.adapters.claude_code.auto_recall import build_recall_block
+        imp, brain = _pair(tmp_path, "foo", "same text\n", "same text\n")
+        results = [
+            _r(imp, 0.74, source="imports", rerank=-0.5),
+            _r(brain, 0.66, source="brain", rerank=1.5),
+        ]
+        block, _, injected = build_recall_block(
+            "q", _FakeRetriever(results=results), k=10, budget_tokens=100_000,
+            min_score=0.70, inject_policy=policy)
+        assert [c.path for c in injected] == [brain]
+        assert injected[0].score == pytest.approx(0.74)
+        assert injected[0].rerank_score == pytest.approx(1.5)
+        assert f"## {brain} (score 0.74)" in block
+
+    def test_collapse_max_rerank_ignores_missing(self, policy, tmp_path):
+        imp, brain = _pair(tmp_path, "foo", "same\n", "same\n")
+        _, _, injected = build_recall_block_for(
+            [_r(imp, 0.5, source="imports", rerank=-1.0),
+             _r(brain, 0.6, source="brain")], inject_policy=policy)
+        assert [c.path for c in injected] == [brain]
+        assert injected[0].score == pytest.approx(0.6)
+        assert injected[0].rerank_score == pytest.approx(-1.0)
+
+    def test_same_stem_different_content_keeps_both(self, policy, tmp_path):
+        imp, brain = _pair(tmp_path, "foo", "imported text\n", "brain text\n")
+        results = [
+            _r(imp, 0.8, source="imports"),
+            _r(brain, 0.7, source="brain"),
+        ]
+        assert _injected_paths(results, inject_policy=policy) == [imp, brain]
+
+    def test_unreadable_file_keeps_both(self, policy, tmp_path):
+        imp, brain = _pair(tmp_path, "foo", "same\n", "same\n")
+        Path(imp).unlink()
+        results = [
+            _r(imp, 0.8, source="imports"),
+            _r(brain, 0.7, source="brain"),
+        ]
+        assert _injected_paths(results, inject_policy=policy) == [imp, brain]
 
     def test_same_source_same_stem_both_stay(self, policy):
         results = [
