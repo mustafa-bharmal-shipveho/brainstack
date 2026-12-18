@@ -763,3 +763,38 @@ def test_resolve_daemon_socket_delegates_to_recall_config(
         tmp_path / "from-recall-config.sock"
     )
     assert seen == ["/cfg/x.sock"]
+
+
+# ---------- U3: oversize prompts skip instead of hitting the daemon ----------
+
+class TestDaemonLimitMirror:
+    def test_client_literals_equal_daemon_values(self):
+        from recall import daemon, daemon_client
+        assert daemon_client.MAX_REQUEST_BYTES == daemon.MAX_REQUEST_BYTES
+        assert daemon_client.MAX_PROMPT_CHARS == daemon.MAX_PROMPT_CHARS
+
+
+class TestOversizeEndToEnd:
+    def test_200kb_prompt_records_oversize_skip_not_unavailable(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys
+    ):
+        spy = _patch(monkeypatch, daemon_return=(None, "protocol_error"),
+                     loader=_RecordingLoader())
+        stdin_with({"session_id": "s", "prompt": "x" * 200_000})
+        rc = handle_hook("UserPromptSubmit", config=tmp_config)
+        assert rc == 0
+        assert spy.calls == []
+        ext = _auto_recall_ext(tmp_config)
+        print("EVENT:", ext)
+        assert ext["x_outcome"] == "skip"
+        assert ext["x_skip_reason"] == "oversize"
+
+    def test_normal_prompt_still_uses_daemon(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys
+    ):
+        spy = _patch(monkeypatch, daemon_return=(_wire_response(), None),
+                     loader=_RecordingLoader())
+        stdin_with({"session_id": "s", "prompt": _PROMPT})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        assert len(spy.calls) == 1
+        assert _auto_recall_ext(tmp_config)["x_path"] == "daemon"

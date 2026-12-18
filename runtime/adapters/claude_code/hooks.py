@@ -145,6 +145,11 @@ def handle_hook(event_name: str, *, config: RuntimeConfig | None = None) -> int:
         # Tolerant: unknown event names are noops, not errors. Future-proof.
         return 0
 
+    # Headless `claude -p` calls made by brainstack itself (digest provider)
+    # set this so the hook neither injects into them nor logs them.
+    if os.environ.get("BRAINSTACK_HEADLESS") == "1":
+        return 0
+
     config = config or RuntimeConfig.load()
     payload = _read_stdin_json()
     session_id = (

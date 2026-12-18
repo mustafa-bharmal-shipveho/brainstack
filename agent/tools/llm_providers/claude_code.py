@@ -112,6 +112,7 @@ class ClaudeCodeProvider(LLMProvider):
             res = subprocess.run(
                 cmd, input=stdin_text, capture_output=True, text=True,
                 timeout=timeout_s,
+                env={**os.environ, "BRAINSTACK_HEADLESS": "1"},
             )
         except subprocess.TimeoutExpired as e:
             raise LLMError(f"claude -p timeout after {timeout_s}s") from e

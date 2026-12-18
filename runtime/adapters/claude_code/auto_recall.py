@@ -168,6 +168,16 @@ class DaemonResults:
         return list(results[:k])
 
 
+def _is_oversize(prompt: str) -> bool:
+    """Prompt the daemon would refuse. Lazy import of the stdlib-only
+    client (never `recall.daemon`); if it is missing, do not skip here."""
+    try:
+        from recall.daemon_client import prompt_exceeds_daemon_limits
+    except Exception:
+        return False
+    return prompt_exceeds_daemon_limits(prompt)
+
+
 def should_skip(prompt: str, *, min_chars: int) -> tuple[bool, str | None]:
     """Decide whether to skip auto-recall for this prompt.
 
@@ -180,6 +190,10 @@ def should_skip(prompt: str, *, min_chars: int) -> tuple[bool, str | None]:
         return True, "too_short"
     if stripped.startswith("/"):
         return True, "slash"
+    if stripped.startswith("<task-notification>"):
+        return True, "task_notification"
+    if _is_oversize(prompt):
+        return True, "oversize"
     if _normalize_ack(stripped) in _ACKS:
         return True, "ack"
     return False, None

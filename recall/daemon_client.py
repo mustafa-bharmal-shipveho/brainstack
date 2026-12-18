@@ -30,6 +30,28 @@ from pathlib import Path
 # `recall.daemon` so this module stays free of the heavy import chain.
 PROTOCOL_VERSION = 1
 
+# Daemon request limits, mirrored as literals for the same reason. A test
+# pins them equal to `recall.daemon.MAX_REQUEST_BYTES` / `MAX_PROMPT_CHARS`.
+MAX_REQUEST_BYTES = 65536
+MAX_PROMPT_CHARS = 20000
+
+# Upper bound for every non-prompt field of an `op: query` request line
+# (op, k, session_id, source, type, rerank, budget_ms, braces, newline).
+_REQUEST_OVERHEAD_BYTES = 1024
+
+
+def prompt_exceeds_daemon_limits(prompt: str) -> bool:
+    """True when the daemon would refuse this prompt: over the char limit,
+    or its encoded request line over the byte limit. The request is encoded
+    like `request()` does (`json.dumps` with ASCII escapes), so a non-ASCII
+    prompt under the char limit can still be oversize. Non-prompt fields are
+    covered by a fixed overhead allowance (an upper bound).
+    """
+    if len(prompt) > MAX_PROMPT_CHARS:
+        return True
+    encoded = json.dumps(prompt, separators=(",", ":")).encode("utf-8")
+    return len(encoded) + _REQUEST_OVERHEAD_BYTES > MAX_REQUEST_BYTES
+
 # Reasons that mean the daemon is DOWN — nothing is listening, so nothing
 # holds the embedded store's exclusive lock and an in-process fallback is
 # safe. Every other reason (`timeout`, `protocol_error`, `server_error`)
@@ -236,7 +258,10 @@ def reindex(socket_path: Path | str, *, timeout_s: float = 600.0) -> dict:
 __all__ = [
     "DaemonUnavailable",
     "DAEMON_DOWN_REASONS",
+    "MAX_PROMPT_CHARS",
+    "MAX_REQUEST_BYTES",
     "PROTOCOL_VERSION",
+    "prompt_exceeds_daemon_limits",
     "request",
     "query",
     "status",

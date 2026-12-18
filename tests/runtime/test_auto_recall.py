@@ -1099,3 +1099,100 @@ class TestInjectionHardening:
         ])
         block, _, _ = build_recall_block("q", retr, k=5, budget_tokens=1500)
         assert "[excerpt truncated]" not in block
+
+
+# ---------- U3: task-notification and oversize skips ----------
+
+class TestShouldSkipU3:
+    def test_task_notification_prompt_skips(self):
+        from runtime.adapters.claude_code.auto_recall import should_skip
+        skip, reason = should_skip(
+            "  <task-notification>\n<task-id>abc</task-id>\n"
+            "<status>completed</status>\n</task-notification>",
+            min_chars=8,
+        )
+        assert (skip, reason) == (True, "task_notification")
+
+    def test_tag_mid_prompt_does_not_skip(self):
+        from runtime.adapters.claude_code.auto_recall import should_skip
+        skip, _ = should_skip(
+            "why does the <task-notification> tag show up in my logs?",
+            min_chars=8,
+        )
+        assert skip is False
+
+    def test_one_char_over_limit_is_oversize(self):
+        from recall.daemon_client import MAX_PROMPT_CHARS
+        from runtime.adapters.claude_code.auto_recall import should_skip
+        skip, reason = should_skip("a" * (MAX_PROMPT_CHARS + 1), min_chars=8)
+        assert (skip, reason) == (True, "oversize")
+
+    def test_exactly_at_limit_proceeds(self):
+        from recall.daemon_client import MAX_PROMPT_CHARS
+        from runtime.adapters.claude_code.auto_recall import should_skip
+        skip, reason = should_skip("a" * MAX_PROMPT_CHARS, min_chars=8)
+        assert (skip, reason) == (False, None)
+
+    def test_non_ascii_under_char_limit_but_over_byte_limit_is_oversize(self):
+        from recall.daemon_client import MAX_PROMPT_CHARS
+        from runtime.adapters.claude_code.auto_recall import should_skip
+        prompt = "é" * (MAX_PROMPT_CHARS - 100)  # 2 bytes in UTF-8, 6 as é
+        assert len(prompt) < MAX_PROMPT_CHARS
+        skip, reason = should_skip(prompt, min_chars=8)
+        assert (skip, reason) == (True, "oversize")
+
+
+class TestHookU3:
+    def test_task_notification_logs_skip_reason(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys
+    ):
+        import runtime.adapters.claude_code.hooks as hooks_mod
+        monkeypatch.setattr(
+            hooks_mod, "_daemon_query",
+            lambda *a, **k: pytest.fail("daemon must not be called"),
+        )
+        stdin_with({"session_id": "s",
+                    "prompt": "<task-notification>done</task-notification>"})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        ar = [e for e in load_events(tmp_config.event_log_path)
+              if e.event == "AutoRecall"]
+        assert len(ar) == 1
+        assert ar[0].extensions["x_outcome"] == "skip"
+        assert ar[0].extensions["x_skip_reason"] == "task_notification"
+
+    def test_headless_env_is_a_total_noop(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys
+    ):
+        import runtime.adapters.claude_code.hooks as hooks_mod
+        monkeypatch.setenv("BRAINSTACK_HEADLESS", "1")
+        monkeypatch.setattr(
+            hooks_mod, "_daemon_query",
+            lambda *a, **k: pytest.fail("daemon must not be called"),
+        )
+        stdin_with({"session_id": "s", "prompt": "what is the escalation protocol?"})
+        rc = handle_hook("UserPromptSubmit", config=tmp_config)
+        assert rc == 0
+        assert capsys.readouterr().out == ""
+        assert not tmp_config.event_log_path.exists() or \
+            load_events(tmp_config.event_log_path) == []
+
+    def test_headless_unset_or_other_value_still_runs(
+        self, tmp_config: RuntimeConfig, stdin_with, monkeypatch, capsys
+    ):
+        monkeypatch.setenv("BRAINSTACK_HEADLESS", "0")
+        stdin_with({"session_id": "s", "prompt": "hi"})
+        handle_hook("UserPromptSubmit", config=tmp_config)
+        assert load_events(tmp_config.event_log_path)
+
+    def test_importing_hooks_does_not_import_recall_daemon(self):
+        import subprocess
+        import sys as _sys
+        code = (
+            "import sys\n"
+            "import runtime.adapters.claude_code.hooks\n"
+            "import runtime.adapters.claude_code.auto_recall\n"
+            "sys.exit(1 if 'recall.daemon' in sys.modules else 0)\n"
+        )
+        r = subprocess.run([_sys.executable, "-c", code],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr

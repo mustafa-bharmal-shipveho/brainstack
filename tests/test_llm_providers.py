@@ -230,6 +230,44 @@ class TestClaudeCodeProvider:
             f"is present (got reason: {reason!r})"
         )
 
+    def test_invoke_sets_headless_env_and_keeps_inherited_env(
+        self, providers_mod, monkeypatch
+    ):
+        """The hook subprocess must see BRAINSTACK_HEADLESS=1 so auto-recall
+        never injects into the digest's own `claude -p` call."""
+        monkeypatch.setenv("U3_SENTINEL_VAR", "kept")
+        monkeypatch.delenv("BRAINSTACK_HEADLESS", raising=False)
+        p = self._provider(providers_mod)
+        captured = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0,
+                stdout=json.dumps({
+                    "type": "result", "subtype": "success",
+                    "is_error": False, "result": json.dumps({"answer": "ok"}),
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                    "total_cost_usd": 0.0,
+                    "modelUsage": {"m": {"inputTokens": 1, "outputTokens": 1}},
+                }),
+                stderr="",
+            )
+
+        with patch("shutil.which", return_value="/usr/local/bin/claude"), \
+             patch("subprocess.run", side_effect=fake_run):
+            p.invoke(system="s", prompt="p", model="haiku",
+                     json_schema={"type": "object",
+                                  "properties": {"answer": {"type": "string"}},
+                                  "required": ["answer"]},
+                     max_budget_usd=0.05, timeout_s=30)
+
+        env = captured["env"]
+        assert env is not None
+        assert env["BRAINSTACK_HEADLESS"] == "1"
+        assert env["U3_SENTINEL_VAR"] == "kept"
+        assert "BRAINSTACK_HEADLESS" not in os.environ
+
     def test_invoke_builds_expected_subprocess_command(self, providers_mod):
         """Lock down the CLI flag surface. If `claude -p` changes flag
         names upstream, this test should be the first thing to break."""
