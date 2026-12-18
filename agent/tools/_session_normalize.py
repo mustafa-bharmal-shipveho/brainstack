@@ -43,6 +43,9 @@ class NormalizedSession:
     model: str | None
     messages: list[NormalizedMessage]
     raw_token_estimate: int
+    # True for a non-interactive run (a Codex rollout whose session_meta
+    # originator is "codex_exec"). The digest job skips these.
+    headless: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +255,7 @@ def normalize_codex_session(path: Path | str) -> NormalizedSession | None:
     cwd: str | None = None
     git_branch: str | None = None
     model: str | None = None
+    headless = False
     timestamps: list[str] = []
     text_bytes_for_estimate: list[str] = []
 
@@ -263,6 +267,8 @@ def normalize_codex_session(path: Path | str) -> NormalizedSession | None:
         payload = obj.get("payload") or {}
 
         if etype == "session_meta" and isinstance(payload, dict):
+            if payload.get("originator") == "codex_exec":
+                headless = True
             if session_id is None:
                 sid = payload.get("id")
                 if isinstance(sid, str):
@@ -307,6 +313,7 @@ def normalize_codex_session(path: Path | str) -> NormalizedSession | None:
         model=model,
         messages=messages,
         raw_token_estimate=_token_estimate(*text_bytes_for_estimate),
+        headless=headless,
     )
 
 

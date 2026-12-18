@@ -33,6 +33,8 @@ SCHEMA_VERSION = 1
 # Paths are relative to `brain_root`.
 DREAM_STATUS_REL = Path("runtime/dream_status.json")
 DAEMON_SOCKET_REL = Path("runtime/recall.sock")
+DIGEST_STATUS_REL = Path("runtime/digest_status.json")
+DIGEST_FAILED_REL = Path("memory/episodic/digests/_failed.jsonl")
 
 IMPORTS_WARN_HOURS = 2.0
 IMPORTS_FAIL_HOURS = 24.0
@@ -41,6 +43,14 @@ TRACKED_FILE_FAIL_BYTES = 50 * 1024 * 1024
 LOG_WARN_BYTES = 20 * 1024 * 1024
 DREAM_FAIL_HOURS = 36.0
 HEALTH_STALE_HOURS = 26.0
+# digest_backlog: WARN once this many hourly digest runs in a row attempted
+# sessions and wrote none.
+DIGEST_FAILED_RUNS_WARN = 2
+# digest_backlog: WARN when `pending` grew run over run AND is at least
+# this large. Measured 2026-12-17: about 16 interactive sessions a day
+# (Claude + Codex desktop) and about 78 headless `codex exec` rollouts a
+# day, so 100 is roughly one full day of arrivals left undigested.
+DIGEST_PENDING_WARN = 100
 # A local AF_UNIX connect either completes in microseconds or the socket is
 # not being served. 0.5 s only bought a longer stall on the failure path.
 DAEMON_CONNECT_TIMEOUT_S = 0.15
@@ -179,7 +189,7 @@ def default_brain_root() -> Path:
 
 
 # ---------------------------------------------------------------------------
-# The catalogue — nine pure checks, in CHECKS order.
+# The catalogue: ten pure checks, in CHECKS order.
 # ---------------------------------------------------------------------------
 
 
@@ -581,6 +591,68 @@ def check_dream_cycle(env: HealthEnv) -> CheckResult:
     return CheckResult("dream_cycle", "PASS", evidence)
 
 
+def check_digest_backlog(env: HealthEnv) -> CheckResult:
+    """Session-digest pipeline progress, from `runtime/digest_status.json`
+    (written by `digest_cli.py incremental` every hourly tick).
+
+    WARN when `consecutive_failed_runs` reaches DIGEST_FAILED_RUNS_WARN
+    (runs that attempted sessions and wrote no digest), or when `pending`
+    grew since the previous run and is at least DIGEST_PENDING_WARN.
+    PASS with the counts otherwise. SKIP when the status file is missing
+    (digests not enabled, or the job never ran). Statuses written before
+    the history keys existed read as zero failed runs and no growth."""
+    brain = env.brain_root
+    data = _read_json(brain / DIGEST_STATUS_REL)
+    if not isinstance(data, dict):
+        return CheckResult(
+            "digest_backlog", "SKIP",
+            "no runtime/digest_status.json (digests not enabled or never ran)",
+        )
+
+    def _int(key: str) -> Optional[int]:
+        v = data.get(key)
+        if isinstance(v, bool) or not isinstance(v, int):
+            return None
+        return v
+
+    pending = _int("pending") or 0
+    prev_pending = _int("previous_pending")
+    failed_runs = _int("consecutive_failed_runs") or 0
+    parts = [
+        f"processed={_int('processed') or 0}",
+        f"written={_int('written') or 0}",
+        f"failed={_int('failed') or 0}",
+        f"given_up={_int('given_up') or 0}",
+        f"pending={pending}"
+        + (f" (was {prev_pending})" if prev_pending is not None else ""),
+        f"consecutive_failed_runs={failed_runs}",
+    ]
+    ts = _parse_iso_z(str(data.get("ts") or ""))
+    evidence = (f"last run {_ts(ts)}: " if ts is not None else "") \
+        + " ".join(parts)
+
+    fix = (
+        f"read last_error in {_brain_display(brain)}/{DIGEST_FAILED_REL}, "
+        f"then run {_brain_display(brain)}/tools/digest_cli.py incremental "
+        "by hand"
+    )
+    if failed_runs >= DIGEST_FAILED_RUNS_WARN:
+        return CheckResult(
+            "digest_backlog", "WARN",
+            evidence + f"; {failed_runs} runs in a row wrote no digest",
+            fix,
+        )
+    if (prev_pending is not None and pending > prev_pending
+            and pending >= DIGEST_PENDING_WARN):
+        return CheckResult(
+            "digest_backlog", "WARN",
+            evidence + "; backlog is growing",
+            "raise BRAINSTACK_DIGEST_LIMIT for the claude-extras agent, "
+            "or check that digests succeed: " + fix,
+        )
+    return CheckResult("digest_backlog", "PASS", evidence)
+
+
 def check_drift(env: HealthEnv) -> CheckResult:
     """Compares the brain against the pinned brainstack repo via
     `check_freshness.detect_drift`."""
@@ -707,6 +779,7 @@ CHECKS: tuple = (
     check_large_tracked_files,
     check_log_sizes,
     check_dream_cycle,
+    check_digest_backlog,
     check_drift,
     check_auto_recall_config,
     check_daemon,

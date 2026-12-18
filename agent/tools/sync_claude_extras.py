@@ -29,10 +29,13 @@ gets its own (longer) timeout, `BRAINSTACK_DIGEST_TIMEOUT_S` (default
 `--max-seconds` (from `BRAINSTACK_DIGEST_LIMIT` /
 `BRAINSTACK_DIGEST_MAX_SECONDS`, defaults 3 / 1500) so it stops cleanly
 before the process-level timeout ever fires. Its
-`digests: processed=... pending=... elapsed_s=... budget_hit=...`
-summary line is quoted into this log; the CLI itself writes
-`runtime/digest_status.json` from the same numbers, so a backlog is
-visible instead of silently growing.
+`digests: processed=... pending=... elapsed_s=... budget_hit=...
+failed=... given_up=...` summary line is quoted into this log verbatim
+(new fields only ever append, so the prefix match below still holds);
+the CLI itself writes `runtime/digest_status.json` from the same
+numbers plus run-over-run history, so a backlog or a run of failed
+ticks is visible (`recall health`, check `digest_backlog`) instead of
+silently growing.
 
 Invoked by: ~/Library/LaunchAgents/com.brainstack.claude-extras.plist
 """

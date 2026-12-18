@@ -37,7 +37,7 @@ so the wall looked like patience.
 
 ### The catalogue
 
-`recall/health.py` holds nine checks. Every one is a pure function of an
+`recall/health.py` holds ten checks. Every one is a pure function of an
 injected `HealthEnv` (brain root, home, cwd, clock, platform, a command runner,
 a socket connector), so the whole catalogue is unit-testable with no real git,
 no `launchctl`, no network and no sockets. See `tests/recall/test_health.py`.
@@ -50,6 +50,7 @@ no `launchctl`, no network and no sockets. See `tests/recall/test_health.py`.
 | `large_tracked_files` | Any tracked file over 50 MB fails. Lists the three largest so the line stays readable in a banner. | `git ls-files -z` + `stat` |
 | `log_sizes` | Any `runtime/logs/events.log*.jsonl` or `memory/episodic/**/AGENT_LEARNINGS*.jsonl` over 20 MB warns. Rolled files count. | Filesystem |
 | `dream_cycle` | Prefers `runtime/dream_status.json`, falls back to `dream.log`'s mtime and last `dream cycle:` line. Older than 36 h fails; `llm_errors` containing `provider_unavailable` fails; other `llm_errors` warn. Neither file skips. | JSON / log text |
+| `digest_backlog` | Reads `runtime/digest_status.json`. Warns when `consecutive_failed_runs` is 2 or more (hourly runs in a row that attempted sessions and wrote no digest), or when `pending` grew since the previous run and is at least 100. The fix points at `last_error` in `memory/episodic/digests/_failed.jsonl`. No status file skips. | JSON |
 | `drift` | Loads `check_freshness.detect_drift` from the repo pinned in `<brain>/.brainstack-repo-path` (or the checkout `recall` was installed from) and warns with its summary. No repo skips. | `check_freshness` |
 | `auto_recall_config` | Only runs when the global `runtime/pyproject.toml` sets `enable_auto_recall = true`. Fails when the config resolved from the current directory turns it back off, naming the shadowing file. | `tomllib` + `RuntimeConfig.load()` |
 | `daemon` | Configured (plist or socket present) and the socket refuses a connection fails. Not configured skips. | Injected AF_UNIX connect |
@@ -155,6 +156,37 @@ from the 600s adapter ceiling), forwards `BRAINSTACK_DIGEST_LIMIT` /
 several ticks in a row. The run still exits 0 when the digest step completed
 even with `pending > 0` — that's a backlog, not a failure — and exits 1 only
 on a real failure (non-zero rc or an actual timeout kill).
+
+### Candidate order, failure ledger, and status history
+
+Each `incremental` run lists every session file from all sources without
+parsing, drops files older than `--since-days` (default 60) and files modified
+in the last `--settle-minutes` (default 60, the session is still in progress),
+and processes the rest newest first. A transcript whose first user turn is the
+digest job's own summarizer prompt (every `claude -p` call writes one) is
+skipped and never counted as pending. So is a headless Codex rollout (session
+originator `codex_exec`, for example a scripted review).
+
+A failed digest is recorded in `memory/episodic/digests/_failed.jsonl`, next to
+the success sidecar `_imported.jsonl`. One row per attempt: `session_id`,
+`source`, `content_sha256`, `source_path`, `attempts`, `last_error` (truncated
+to 300 characters, no prompt content), `ts`. The last row per session wins.
+After 3 failed attempts on the same content hash the session is given up: it is
+counted as `given_up`, not retried, and not counted as pending. When the
+transcript changes, its hash changes and the count starts again. The success
+sidecar loader never reads the ledger. To retry a given-up session by hand,
+delete its rows from `_failed.jsonl`. Attempts, failed or not, count against
+`--limit`.
+
+The summary line appends `failed=F given_up=G` after the original fields.
+`runtime/digest_status.json` keeps `ts`, `processed`, `pending`, `elapsed_s`,
+and `budget_hit` with their old meaning and adds `written`, `failed`,
+`given_up`, `consecutive_failed_runs` (carried from the previous status: runs
+in a row with at least one failure and no digest written), and
+`previous_pending` (the previous run's `pending`, or null). The
+`digest_backlog` health check reads it. A run that finds another run holding
+the lock prints a skip line and leaves the status file alone. The command
+still exits 0 when every attempt failed; `recall health` is the alarm.
 
 ## Auto-recall
 

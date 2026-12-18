@@ -6,12 +6,18 @@ and a markdown file with YAML front-matter for browse + git sync).
 
 Architecture (matches the approved plan):
 
-    1. Walk sessions (Claude `~/.claude/projects/<slug>/<uuid>.jsonl`,
-       Codex `~/.codex/sessions/.../rollout-*.jsonl`, and OMP
-       `~/.omp/agent/sessions/<slug>/<timestamp>_<uuid>.jsonl`).
+    1. List candidate session files from every source (Claude
+       `~/.claude/projects/<slug>/<uuid>.jsonl`, Codex
+       `~/.codex/sessions/.../rollout-*.jsonl`, and OMP
+       `~/.omp/agent/sessions/<slug>/<timestamp>_<uuid>.jsonl`) without
+       parsing, drop files outside the `since_days` window or still
+       inside the settle window, and sort newest first by mtime.
     2. Dedup via content-SHA sidecar at
        memory/episodic/digests/_imported.jsonl. Re-runs are no-ops
-       when nothing changed.
+       when nothing changed. Sessions whose digest failed are recorded
+       in the failure ledger `_failed.jsonl` next to it and given up
+       after FAILURE_MAX_ATTEMPTS tries on the same content. The digest
+       job's own `claude -p` transcripts are skipped after parsing.
     3. Normalize (via _session_normalize) so the LLM doesn't see
        upstream-format quirks.
     4. Redact each turn's text via _redact_common.redact_for_write
@@ -23,8 +29,9 @@ Architecture (matches the approved plan):
     7. Record the session's content_sha256 in the sidecar.
 
 One bad session must not break the run. Provider errors are caught
-per-session, logged with the session id, and counted in the `failed`
-stat. A truly broken provider (no auth) raises ProviderNotAvailable
+per-session, logged with the session id, counted in the `failed`
+stat, and written to the failure ledger so the same content stops
+consuming the per-run budget after FAILURE_MAX_ATTEMPTS tries. A truly broken provider (no auth) raises ProviderNotAvailable
 before the loop starts so the user sees the fix-it text once, not 388
 times.
 """
@@ -36,6 +43,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -74,6 +82,16 @@ SINGLE_PASS_TOKEN_LIMIT = 60_000
 # Haiku's context is 200K so 120K leaves headroom for system prompt +
 # schema instructions.
 CHUNK_TOKEN_TARGET = 120_000
+
+# A session whose digest failed this many times for the SAME content
+# hash is given up: counted, never retried, never counted as pending.
+# A content change (the transcript grew) resets the count.
+FAILURE_MAX_ATTEMPTS = 3
+
+# `last_error` in the failure ledger is truncated to this many chars.
+# Provider errors can echo stdout; the ledger must never carry prompt
+# or transcript content in bulk.
+FAILURE_ERROR_MAX_CHARS = 300
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +282,113 @@ def iter_omp_sessions(
 
 
 # ---------------------------------------------------------------------------
+# Candidate list (newest first, filtered before parsing)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SessionCandidate:
+    """One session file on disk, not yet parsed."""
+    source: str          # "claude" | "codex" | "omp"
+    path: Path
+    mtime: float
+    project_slug: str | None = None
+
+
+def _codex_sessions_dir(codex_root: Path) -> Path | None:
+    sessions_dir = codex_root / "sessions"
+    if sessions_dir.is_dir():
+        return sessions_dir
+    # Allow caller to pass either the parent or `sessions` directly.
+    if codex_root.name == "sessions" and codex_root.is_dir():
+        return codex_root
+    return None
+
+
+def _raw_candidates(projects_root: Path | None, codex_root: Path | None,
+                    omp_root: Path | None) -> Iterator[tuple[str, Path,
+                                                             str | None]]:
+    if projects_root is not None and Path(projects_root).is_dir():
+        for slug_dir in Path(projects_root).iterdir():
+            if slug_dir.is_dir():
+                for jsonl in slug_dir.glob("*.jsonl"):
+                    yield "claude", jsonl, slug_dir.name
+    if codex_root is not None:
+        sessions_dir = _codex_sessions_dir(Path(codex_root))
+        if sessions_dir is not None:
+            for path in sessions_dir.rglob("rollout-*.jsonl"):
+                yield "codex", path, None
+    if omp_root is not None and Path(omp_root).is_dir():
+        for slug_dir in Path(omp_root).iterdir():
+            if slug_dir.is_dir():
+                for jsonl in slug_dir.glob("*.jsonl"):
+                    yield "omp", jsonl, slug_dir.name
+
+
+def list_session_candidates(
+    *,
+    projects_root: Path | None,
+    codex_root: Path | None,
+    omp_root: Path | None = None,
+    since_days: float | None = None,
+    settle_seconds: float | None = None,
+    now: float | None = None,
+) -> list[SessionCandidate]:
+    """Every session file from every configured source, newest first by
+    mtime, WITHOUT parsing. Files older than `since_days` and files
+    modified in the last `settle_seconds` (still in progress) are
+    dropped. `None` disables that filter. Ties sort by path so the order
+    is deterministic."""
+    now = time.time() if now is None else now
+    out: list[SessionCandidate] = []
+    for source, path, slug in _raw_candidates(projects_root, codex_root,
+                                              omp_root):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        age = now - mtime
+        if since_days is not None and age > since_days * 86400:
+            continue
+        if settle_seconds is not None and age < settle_seconds:
+            continue
+        out.append(SessionCandidate(source, path, mtime, slug))
+    out.sort(key=lambda c: (-c.mtime, str(c.path)))
+    return out
+
+
+def _parse_candidate(c: SessionCandidate) -> NormalizedSession | None:
+    """Normalize one candidate. Raises on unparseable input; returns
+    None for a file with no conversational turns."""
+    if c.source == "claude":
+        ns = normalize_claude_session(c.path, project_slug=c.project_slug)
+    elif c.source == "codex":
+        ns = normalize_codex_session(c.path)
+    else:
+        ns = normalize_omp_session(c.path, project_slug=c.project_slug)
+    if ns is not None:
+        ns.__dict__["_source_path"] = c.path
+    return ns
+
+
+def is_self_transcript(ns: NormalizedSession) -> bool:
+    """True when `ns` is a transcript the digest job wrote itself: every
+    summarizer `claude -p` call is recorded as a session whose first
+    user turn is the digest system prompt. The claude-code provider sends
+    `SYSTEM:\\n<system>\\n\\nUSER:\\n<prompt>` on stdin, so an optional
+    leading `SYSTEM:` marker is stripped before comparing."""
+    for m in ns.messages:
+        if getattr(m, "role", None) != "user":
+            continue
+        text = (getattr(m, "text", "") or "").lstrip()
+        if text.startswith("SYSTEM:"):
+            text = text[len("SYSTEM:"):].lstrip()
+        return any(text.startswith(p.strip())
+                   for p in (SYSTEM_PROMPT, CHUNK_SYSTEM_PROMPT,
+                             MERGE_SYSTEM_PROMPT))
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Sidecar (content-SHA dedup)
 # ---------------------------------------------------------------------------
 
@@ -304,6 +429,60 @@ def _append_sidecar(brain_root: Path, entry: dict) -> None:
         f.write(json.dumps(entry) + "\n")
 
 
+# ---------------------------------------------------------------------------
+# Failure ledger (separate from the success sidecar)
+# ---------------------------------------------------------------------------
+
+def _failed_path(brain_root: Path) -> Path:
+    return brain_root / "memory" / "episodic" / "digests" / "_failed.jsonl"
+
+
+def _load_failures(brain_root: Path) -> dict[str, tuple[str, int]]:
+    """Return {session_id: (content_sha256, attempts)} from the failure
+    ledger, last row per session wins. Tolerates partial/missing files.
+    The success sidecar loader never reads this file, so a failure row
+    can never mark a session as digested."""
+    out: dict[str, tuple[str, int]] = {}
+    fp = _failed_path(brain_root)
+    if not fp.is_file():
+        return out
+    try:
+        for line in fp.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sid = e.get("session_id")
+            sha = e.get("content_sha256")
+            attempts = e.get("attempts")
+            if (isinstance(sid, str) and isinstance(sha, str)
+                    and isinstance(attempts, int)
+                    and not isinstance(attempts, bool)):
+                out[sid] = (sha, attempts)
+    except OSError:
+        pass
+    return out
+
+
+def _append_failure(brain_root: Path, entry: dict) -> None:
+    fp = _failed_path(brain_root)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    with open(fp, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def _short_error(e: BaseException, *, with_type: bool) -> str:
+    text = " ".join(str(e).split())
+    if with_type:
+        text = f"{type(e).__name__}: {text}"
+    if len(text) > FAILURE_ERROR_MAX_CHARS:
+        text = text[:FAILURE_ERROR_MAX_CHARS - 3] + "..."
+    return text
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     try:
@@ -313,21 +492,6 @@ def _file_sha256(path: Path) -> str:
     except OSError:
         return ""
     return h.hexdigest()
-
-
-def _session_source_path(ns: NormalizedSession,
-                          claude_root: Path | None) -> Path | None:
-    """Recover the on-disk path for a session. iter_codex_sessions and
-    iter_omp_sessions stash it; for Claude we reconstruct from
-    project_slug + sid."""
-    p = ns.__dict__.get("_source_path")
-    if isinstance(p, Path):
-        return p
-    if ns.source == "claude" and claude_root and ns.project_slug:
-        # File name is "<sid>.jsonl" by convention.
-        candidate = claude_root / ns.project_slug / f"{ns.session_id}.jsonl"
-        return candidate if candidate.is_file() else None
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -544,24 +708,38 @@ def backfill(
     log: Callable[[str], None] = lambda s: None,
     limit: int | None = None,
     max_seconds: float | None = None,
+    since_days: float | None = None,
+    settle_seconds: float | None = None,
 ) -> dict:
-    """Walk all configured sources and produce digests. Returns stats.
+    """Digest sessions from all configured sources, newest first. Returns
+    stats.
 
     Concurrency: holds an exclusive lock on `<brain>/.digest-backfill.lock`
-    so two concurrent runs don't race on the sidecar / episodic /
-    markdown writes. A second run while one is in progress is a clean
-    no-op (NOT an error — matches sync_claude_extras' lock semantics).
+    so two concurrent runs don't race on the sidecar / failure ledger /
+    episodic / markdown writes. A second run while one is in progress is
+    a clean no-op (NOT an error; matches sync_claude_extras' lock
+    semantics) and reports `lock_skipped=True`.
 
-    `limit` / `max_seconds` bound how much LLM work ONE call does — the
+    Candidates: `list_session_candidates` lists every session file
+    without parsing, drops files older than `since_days` or modified in
+    the last `settle_seconds` (`None` disables either filter), and sorts
+    newest first, so the most recent work is digested first and an old
+    backlog never blocks it. The digest job's own `claude -p` transcripts
+    (`is_self_transcript`) and headless `codex exec` rollouts
+    (`ns.headless`) are skipped after parsing and are neither processed
+    nor counted as pending.
+
+    `limit` / `max_seconds` bound how much LLM work ONE call does: the
     hourly LaunchAgent tick has a finite window, and each session digest
-    costs several minutes of LLM time. Sessions already digested (SHA
-    matches the sidecar) are free to skip and never count against either
+    costs several minutes of LLM time. Attempts count against `limit`,
+    successes and failures alike. Sessions already digested (SHA matches
+    the sidecar) and sessions given up after FAILURE_MAX_ATTEMPTS failures
+    on the same content are free to skip and never count against either
     budget. Once the budget is exhausted, remaining not-yet-digested
-    sessions are counted into `stats["pending"]` (a cheap SHA check, no
-    LLM call) rather than silently dropped, so the caller can report an
-    accurate backlog instead of just stopping quietly. `stats["budget_hit"]`
-    is true whenever any session is left pending at the end of the
-    call, for either reason (count or time)."""
+    sessions are counted into `stats["pending"]` (a local parse, no LLM
+    call) rather than silently dropped. `stats["budget_hit"]` is true
+    whenever any session is left pending at the end of the call, for
+    either reason (count or time)."""
     brain_root = Path(brain_root)
     brain_root.mkdir(parents=True, exist_ok=True)
     if provider is None:
@@ -575,10 +753,12 @@ def backfill(
     start_ts = time.monotonic()
     stats = {"discovered": 0, "digests_written": 0,
              "skipped_idempotent": 0, "failed": 0,
+             "given_up": 0, "headless_skipped": 0,
              "races_skipped": 0,
              "tokens_in_total": 0, "tokens_out_total": 0,
              "processed": 0, "pending": 0,
-             "elapsed_s": 0.0, "budget_hit": False}
+             "elapsed_s": 0.0, "budget_hit": False,
+             "lock_skipped": False}
 
     ep_path = brain_root / "memory" / "episodic" / "digests" \
               / "AGENT_LEARNINGS.jsonl"
@@ -586,25 +766,73 @@ def backfill(
 
     with _backfill_lock(brain_root, log) as acquired:
         if not acquired:
+            stats["lock_skipped"] = True
             stats["elapsed_s"] = time.monotonic() - start_ts
             return stats
 
-        # Re-read sidecar AFTER acquiring the lock so a freshly-finished
-        # backfill in the other process is reflected.
+        # Re-read sidecar + ledger AFTER acquiring the lock so a
+        # freshly-finished backfill in the other process is reflected.
         seen = _load_sidecar(brain_root)
+        digested_shas = set(seen.values())
+        failures = _load_failures(brain_root)
+        unparseable = 0
 
-        def _process(ns: NormalizedSession,
-                     source_path: Path | None) -> None:
+        def _record_failure(ns: NormalizedSession, source_path: Path,
+                            sha: str, error: str) -> None:
+            prev_sha, prev_attempts = failures.get(ns.session_id, ("", 0))
+            attempts = prev_attempts + 1 if prev_sha == sha else 1
+            failures[ns.session_id] = (sha, attempts)
+            try:
+                _append_failure(brain_root, {
+                    "session_id": ns.session_id,
+                    "source": ns.source,
+                    "content_sha256": sha,
+                    "source_path": str(source_path),
+                    "attempts": attempts,
+                    "last_error": error,
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                        time.gmtime()),
+                })
+            except Exception as e:
+                # Worst case: this session is retried next tick without
+                # its attempt counted. Never fail the run over it.
+                log(f"[{ns.source}] {ns.session_id} FAILURE LEDGER "
+                    f"APPEND FAIL {type(e).__name__}: {e}")
+            if attempts >= FAILURE_MAX_ATTEMPTS:
+                log(f"[{ns.source}] {ns.session_id} giving up after "
+                    f"{attempts} failed attempts on this content")
+
+        def _process(c: SessionCandidate) -> None:
+            nonlocal unparseable
+            source_path = c.path
+            sha_before = _file_sha256(source_path)
+            # Cheap pre-parse skip: this exact content was digested.
+            if sha_before and sha_before in digested_shas:
+                stats["discovered"] += 1
+                stats["skipped_idempotent"] += 1
+                return
+            try:
+                ns = _parse_candidate(c)
+            except Exception:
+                unparseable += 1
+                return
+            if ns is None:
+                return
+            if ns.headless or is_self_transcript(ns):
+                stats["headless_skipped"] += 1
+                return
             stats["discovered"] += 1
-            sha_before = ""
-            if source_path is not None:
-                sha_before = _file_sha256(source_path)
             if sha_before and seen.get(ns.session_id) == sha_before:
                 stats["skipped_idempotent"] += 1
                 return
+            prev = failures.get(ns.session_id)
+            if (prev is not None and prev[0] == sha_before
+                    and prev[1] >= FAILURE_MAX_ATTEMPTS):
+                stats["given_up"] += 1
+                return
 
             # This session is pending (not yet digested). Check the
-            # count/time budget BEFORE doing any LLM work — a session
+            # count/time budget BEFORE doing any LLM work: a session
             # already over budget is counted as pending, never started
             # (no kill mid-summarize, just a clean stop).
             if limit is not None and stats["processed"] >= limit:
@@ -624,32 +852,34 @@ def backfill(
             except LLMError as e:
                 stats["failed"] += 1
                 log(f"[{ns.source}] {ns.session_id} LLM FAIL: {e}")
+                _record_failure(ns, source_path, sha_before,
+                                _short_error(e, with_type=False))
                 return
             except Exception as e:
                 # Broad catch is intentional: per-session isolation is
                 # the contract. A malformed normalizer output, an
                 # unexpected provider exception, an OOM in the prompt
-                # builder — none of these should kill the loop.
+                # builder: none of these should kill the loop.
                 stats["failed"] += 1
                 log(f"[{ns.source}] {ns.session_id} UNEXPECTED "
                     f"{type(e).__name__}: {e}")
+                _record_failure(ns, source_path, sha_before,
+                                _short_error(e, with_type=True))
                 return
 
             # Race detector: if the transcript file grew while we were
             # summarizing, the SHA changed. We still write the digest
             # (it represents the state we summarized), but we DO NOT
-            # update the sidecar with the after-SHA — that would mark
+            # update the sidecar with the after-SHA; that would mark
             # the now-larger file as "digested" when in fact the new
             # tail wasn't seen. Sidecar gets sha_before so the next run
             # sees the after-SHA as different and re-digests.
-            sha_after = sha_before
-            if source_path is not None:
-                sha_after_check = _file_sha256(source_path)
-                if sha_after_check and sha_after_check != sha_before:
-                    stats["races_skipped"] += 1
-                    log(f"[{ns.source}] {ns.session_id} grew during "
-                        f"digest — wrote digest, sidecar holds old SHA "
-                        f"so next run picks up the tail")
+            sha_after_check = _file_sha256(source_path)
+            if sha_after_check and sha_after_check != sha_before:
+                stats["races_skipped"] += 1
+                log(f"[{ns.source}] {ns.session_id} grew during "
+                    f"digest; wrote digest, sidecar holds old SHA "
+                    f"so next run picks up the tail")
 
             meta = _session_meta(ns)
             try:
@@ -668,7 +898,7 @@ def backfill(
                     "session_id": ns.session_id,
                     "source": ns.source,
                     "content_sha256": sha_before,
-                    "source_path": str(source_path) if source_path else None,
+                    "source_path": str(source_path),
                     "digest_ts": ns.ended_at or ns.started_at or "",
                 })
             except Exception as e:
@@ -678,27 +908,19 @@ def backfill(
                 log(f"[{ns.source}] {ns.session_id} SIDECAR APPEND FAIL "
                     f"{type(e).__name__}: {e}")
             seen[ns.session_id] = sha_before
+            digested_shas.add(sha_before)
             stats["digests_written"] += 1
             title = digest.get("title", "")[:60]
             log(f"[{ns.source}] {ns.session_id} → {title!r}")
 
-        if projects_root is not None:
-            projects_root = Path(projects_root)
-            for ns in iter_claude_sessions(projects_root):
-                sp = _session_source_path(ns, claude_root=projects_root)
-                _process(ns, sp)
+        for candidate in list_session_candidates(
+                projects_root=projects_root, codex_root=codex_root,
+                omp_root=omp_root, since_days=since_days,
+                settle_seconds=settle_seconds):
+            _process(candidate)
 
-        if codex_root is not None:
-            codex_root = Path(codex_root)
-            for ns in iter_codex_sessions(codex_root):
-                sp = _session_source_path(ns, claude_root=None)
-                _process(ns, sp)
-
-        if omp_root is not None:
-            omp_root = Path(omp_root)
-            for ns in iter_omp_sessions(omp_root, log=log):
-                sp = _session_source_path(ns, claude_root=None)
-                _process(ns, sp)
+        if unparseable:
+            log(f"skipped {unparseable} unparseable session file(s)")
 
     stats["elapsed_s"] = time.monotonic() - start_ts
     stats["budget_hit"] = stats["pending"] > 0
