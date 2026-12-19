@@ -45,6 +45,9 @@ REQUIRED_RULES = (
     "memory/episodic/AGENT_LEARNINGS*.jsonl",
     "memory/episodic/**/AGENT_LEARNINGS*.jsonl",
     "memory/episodic/**/_imported.jsonl*",
+    # The digest failure ledger: machine-local retry state, and its
+    # `source_path` values name local transcript files.
+    "memory/episodic/**/_failed.jsonl*",
     "*.preCodexFix.bak",
     "runtime/logs/*.jsonl",
     "runtime/logs/injected/",
@@ -153,6 +156,29 @@ def test_upgrade_appends_missing_rules_and_keeps_user_rules(tmp_path: Path):
     )
 
 
+def test_upgrade_adds_failed_ledger_rule_to_a_pre_ledger_brain(
+        tmp_path: Path):
+    """A brain upgraded before the failure ledger existed already has the
+    `_imported.jsonl*` rule. The upgrade must add the `_failed.jsonl*`
+    rule once, without repeating the sidecar rule."""
+    fake_home = tmp_path / "fakehome"
+    env = _fresh_env(fake_home)
+    brain = Path(env["BRAIN_ROOT"])
+    brain.mkdir(parents=True)
+    (brain / ".gitignore").write_text(
+        "my-private-notes/\n"
+        "memory/episodic/**/_imported.jsonl*\n"
+    )
+
+    res = _run("--upgrade", env=env)
+    assert res.returncode == 0, res.stderr
+
+    rules = _rules((brain / ".gitignore").read_text())
+    assert rules.count("memory/episodic/**/_failed.jsonl*") == 1
+    assert rules.count("memory/episodic/**/_imported.jsonl*") == 1
+    assert "my-private-notes/" in rules
+
+
 def test_upgrade_second_run_is_noop(tmp_path: Path):
     """Idempotence is the whole point: `--upgrade` runs on every release,
     and an append that re-fires would grow the file without bound."""
@@ -232,6 +258,9 @@ def test_rolled_names_match_gitignore_globs(tmp_path: Path):
         # Machine-local status files written by sync.sh / the dream cycle.
         "runtime/health.json",
         "runtime/dream_status.json",
+        # Digest success sidecar and failure ledger.
+        "memory/episodic/digests/_imported.jsonl",
+        "memory/episodic/digests/_failed.jsonl",
     ]
     for rel in ignored:
         path = repo / rel

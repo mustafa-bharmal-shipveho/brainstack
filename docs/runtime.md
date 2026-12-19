@@ -142,6 +142,10 @@ scratchpad = 10000
 | `auto_recall_daemon_socket` | str | `"$BRAIN_ROOT/runtime/recall.sock"` | daemon socket path literal, resolved by `recall.config.daemon_socket_path` (env override > this literal > `$BRAIN_ROOT/runtime` > `$BRAIN_HOME` parent > `~/.agent/runtime`) |
 | `auto_recall_min_rerank` | float \| `None` | `None` | reject candidates below this cross-encoder score; `None` (unset, or `"none"`/`"null"`) = gate off. Cross-encoder scores are raw logits (mostly negative), so `0.0` cannot express a calibrated negative threshold — any float, including a negative one, enables the gate. Only enforceable when the daemon supplies rerank scores |
 | `auto_recall_dedup` | bool | `true` | kill switch for the per-session dedup store (don't re-inject an unchanged doc already shown this session) |
+| `auto_recall_inject_policy` | `"score"` \| `"rank"` | `"score"` | injection rule after the gates. `score`: `auto_recall_min_score` is the only score cut. `rank`: inject the top `auto_recall_rank_top` docs in retriever order, plus one more only when its RRF score is at least `auto_recall_rank_ratio` times the top RRF score. `auto_recall_min_score` stays a floor and `auto_recall_min_rerank` stays the cross-encoder gate under both. Any other value falls through to the next layer |
+| `auto_recall_rank_top` | int | `2` | `rank` policy only: docs always kept, in retriever order |
+| `auto_recall_rank_ratio` | float | `0.8` | `rank` policy only: the next doc is kept when its RRF score is at least this times the top RRF score |
+| `auto_recall_rerank_policy` | `"off"` \| `"shape"` | `"off"` | the explicit `rerank` bool the hook sends with every daemon request. `off`: always false. `shape`: true only for prompts under 300 characters with no ID token (`PKG_123`, `ABC-123`, UUIDs, long hex), no URL, and no pasted block (a code fence or two or more line breaks). A daemon started without `--rerank` answers `rerank=true` unranked (`reranked: false`) and loads no model |
 
 `auto_recall_timeout_ms` default is **1500ms**, down from an earlier 3000ms:
 a warm recall daemon answers in roughly 60–130ms plus rerank, so the hard

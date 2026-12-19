@@ -12,15 +12,21 @@ Subcommands:
         via content-SHA sidecar — safe to re-run.
 
     digest_cli.py incremental [--limit N] [--max-seconds S]
+                              [--since-days D] [--settle-minutes M]
         Same as `backfill` but intended for the hourly LaunchAgent.
-        Always considers BOTH sources, but PROCESSES at most N pending
+        Always considers every source, newest session first, within the
+        last D days, skipping sessions modified in the last M minutes
+        (still in progress). PROCESSES at most N pending
         (not-yet-digested) sessions and stops cleanly once S seconds
         have elapsed, so a busy hour with many new sessions can't blow
         past the LaunchAgent's own timeout. Prints a
-        `digests: processed=P pending=Q elapsed_s=E budget_hit=<bool>`
-        summary line for the log and writes the same numbers to
+        `digests: processed=P pending=Q elapsed_s=E budget_hit=<bool>
+        failed=F given_up=G systemic_failure=<bool>` summary line for
+        the log and writes the same
+        numbers, plus run-over-run history, to
         `<brain>/runtime/digest_status.json`.
-        Defaults: --limit 3, --max-seconds 1500.
+        Defaults: --limit 3, --max-seconds 1500, --since-days 60,
+        --settle-minutes 60.
 
     digest_cli.py status
         Print sidecar stats + counts of episodic lines + markdown
@@ -33,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import sys
 from pathlib import Path
@@ -145,13 +152,6 @@ def _cmd_backfill(args, *, source_override: str | None = None) -> int:
     print(f"using provider: {provider.name} "
           f"(default_model={provider.default_model})")
 
-    # Honor --limit by wrapping the adapter's iterators (cheap hack:
-    # set a per-source limit by mutating the adapter's iter functions
-    # via a wrapper. Simpler: pass an upper-bound and short-circuit.)
-    # Adapter walks sources in order; we wrap with a counter.
-    if args.limit:
-        _wrap_limit(adapter, args.limit)
-
     projects_root = Path(args.projects_root) if args.projects_root else (
         _projects_root() if src in ("all", "claude") else None)
     codex_root = Path(args.codex_root) if args.codex_root else (
@@ -167,49 +167,58 @@ def _cmd_backfill(args, *, source_override: str | None = None) -> int:
             omp_root=omp_root,
             provider=provider,
             log=print,
+            # --limit N caps sessions actually digested (LLM attempts).
+            # Already-digested and given-up sessions are free skips.
+            limit=args.limit or None,
         )
     except ProviderNotAvailable as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
+    _print_run_counts(stats)
+    return 0
+
+
+def _print_run_counts(stats: dict) -> None:
     print("---")
     print(f"discovered:    {stats['discovered']}")
     print(f"written:       {stats['digests_written']}")
     print(f"skipped (sha): {stats['skipped_idempotent']}")
     print(f"failed:        {stats['failed']}")
-    return 0
+    print(f"given up:      {stats['given_up']}")
+    print(f"headless skipped: {stats['headless_skipped']}")
 
 
-def _wrap_limit(adapter_mod, limit: int) -> None:
-    """Decorate the adapter's source iterators to stop after `limit`
-    yielded sessions total. Implemented via a shared counter so claude
-    + codex + omp together respect the limit. Used by
-    `backfill --limit N`."""
-    original_claude = adapter_mod.iter_claude_sessions
-    original_codex = adapter_mod.iter_codex_sessions
-    original_omp = adapter_mod.iter_omp_sessions
-    state = {"n": 0}
+def _write_unavailable_status(brain_root: Path, error: str) -> None:
+    """Status row for a run that could not start (no LLM provider), so
+    `recall health` sees the outage instead of a stale last-good row.
+    `pending` and `given_up` keep the previous run's values: nothing was
+    counted this run."""
+    prev: dict = {}
+    try:
+        loaded = json.loads(
+            (brain_root / "runtime" / "digest_status.json").read_text())
+        if isinstance(loaded, dict):
+            prev = loaded
+    except (OSError, ValueError):
+        pass
 
-    def _bounded(orig):
-        def gen(*a, **kw):
-            for item in orig(*a, **kw):
-                if state["n"] >= limit:
-                    return
-                state["n"] += 1
-                yield item
-        return gen
+    def _prev_int(key: str) -> int:
+        v = prev.get(key)
+        return v if isinstance(v, int) and not isinstance(v, bool) else 0
 
-    adapter_mod.iter_claude_sessions = _bounded(original_claude)
-    adapter_mod.iter_codex_sessions = _bounded(original_codex)
-    adapter_mod.iter_omp_sessions = _bounded(original_omp)
+    _write_digest_status(brain_root, {
+        "processed": 0, "pending": _prev_int("pending"), "elapsed_s": 0.0,
+        "budget_hit": False, "failed": 0, "digests_written": 0,
+        "given_up": _prev_int("given_up"),
+    }, error=error)
 
 
 def _cmd_incremental(args) -> int:
     """Bounded incremental digest run for the hourly LaunchAgent.
 
-    Unlike `backfill --limit N` (which caps total DISCOVERED sessions,
-    including free idempotent skips), this caps the number of sessions
-    actually PROCESSED (LLM calls made) and stops cleanly once
+    Like `backfill --limit N`, this caps the number of sessions actually
+    PROCESSED (LLM attempts made); it also stops cleanly once
     `--max-seconds` elapses, rather than running until the LaunchAgent's
     own timeout kills the process mid-summarize. Progress is
     sidecar-idempotent either way, so a bounded run never loses work —
@@ -220,6 +229,7 @@ def _cmd_incremental(args) -> int:
         provider = resolve_provider(args.provider)
     except (ValueError, ProviderNotAvailable) as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        _write_unavailable_status(brain, str(e))
         return 2
 
     print(f"using provider: {provider.name} "
@@ -235,31 +245,58 @@ def _cmd_incremental(args) -> int:
             log=print,
             limit=args.limit,
             max_seconds=args.max_seconds,
+            since_days=args.since_days,
+            settle_seconds=args.settle_minutes * 60,
         )
     except ProviderNotAvailable as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        _write_unavailable_status(brain, str(e))
         return 2
 
-    print("---")
-    print(f"discovered:    {stats['discovered']}")
-    print(f"written:       {stats['digests_written']}")
-    print(f"skipped (sha): {stats['skipped_idempotent']}")
-    print(f"failed:        {stats['failed']}")
-    # Human-readable receipt in the hourly log.
+    if stats.get("lock_skipped"):
+        # Another run holds the lock and will write its own receipt.
+        # Writing one for this no-op run would reset the history.
+        print("digests: skipped (another digest run holds the lock)")
+        return 0
+
+    _print_run_counts(stats)
+    # Human-readable receipt in the hourly log. The leading fields keep
+    # their historical order; new fields are appended.
     print(
         f"digests: processed={stats['processed']} "
         f"pending={stats['pending']} "
         f"elapsed_s={stats['elapsed_s']:.1f} "
-        f"budget_hit={stats['budget_hit']}"
+        f"budget_hit={stats['budget_hit']} "
+        f"failed={stats['failed']} "
+        f"given_up={stats['given_up']} "
+        f"systemic_failure={stats.get('systemic_failure', False)}"
     )
     _write_digest_status(brain, stats)
+    # Exit 0 even when every attempt failed: a completed bounded run is
+    # not a crash. `recall health` (digest_backlog) is the alarm surface,
+    # fed by `consecutive_failed_runs` in the status file.
     return 0
 
 
-def _write_digest_status(brain_root: Path, stats: dict) -> None:
-    """Write `runtime/digest_status.json` — the digest step's
-    machine-readable receipt, so a future health check can WARN when
-    `pending` grows for several ticks in a row.
+def _write_digest_status(brain_root: Path, stats: dict, *,
+                         error: str | None = None) -> None:
+    """Write `runtime/digest_status.json`, the digest step's
+    machine-readable receipt, read by the `digest_backlog` health check.
+
+    Shape: `ts`, `processed`, `pending`, `elapsed_s`, `budget_hit` (the
+    original keys, same meaning), plus `written`, `failed`, `given_up`,
+    `consecutive_failed_runs` (runs in a row that attempted at least one
+    session and wrote no digest; carried forward from the previous
+    status), `previous_pending` (`pending` of the previous run, or
+    null when there was no readable previous status), `previous_given_up`
+    (same, for `given_up`), and `systemic_failure` (the run stopped on a
+    failure that was not the transcript's fault: auth, outage, timeout).
+    A systemic run counts toward `consecutive_failed_runs` even when it
+    wrote a digest before it stopped.
+
+    `error`, when present, says the run could not start at all (no LLM
+    provider). Such a row carries `processed=0`, keeps the previous
+    `pending`, and counts as a failed run.
 
     Written here rather than by the hourly wrapper: this is where the
     numbers live. The wrapper used to scrape them back out of the
@@ -268,15 +305,44 @@ def _write_digest_status(brain_root: Path, stats: dict) -> None:
 
     Best-effort: a status-write failure must never fail the run it
     reports on."""
+    status_path = brain_root / "runtime" / "digest_status.json"
+    prev: dict = {}
     try:
-        atomic_write_json(brain_root / "runtime" / "digest_status.json", {
-            "ts": datetime.datetime.now(datetime.timezone.utc)
-                  .strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "processed": int(stats["processed"]),
-            "pending": int(stats["pending"]),
-            "elapsed_s": round(float(stats["elapsed_s"]), 1),
-            "budget_hit": bool(stats["budget_hit"]),
-        })
+        loaded = json.loads(status_path.read_text())
+        if isinstance(loaded, dict):
+            prev = loaded
+    except (OSError, ValueError):
+        pass
+    def _as_int(v, default):
+        return v if isinstance(v, int) and not isinstance(v, bool) else default
+
+    prev_runs = _as_int(prev.get("consecutive_failed_runs", 0), 0)
+    prev_pending = _as_int(prev.get("pending"), None)
+    prev_given_up = _as_int(prev.get("given_up"), None)
+    failed = int(stats.get("failed", 0))
+    written = int(stats.get("digests_written", 0))
+    systemic = bool(stats.get("systemic_failure", False))
+    failed_run = (failed > 0 and written == 0) or systemic \
+        or error is not None
+    row = {
+        "ts": datetime.datetime.now(datetime.timezone.utc)
+              .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "processed": int(stats["processed"]),
+        "pending": int(stats["pending"]),
+        "elapsed_s": round(float(stats["elapsed_s"]), 1),
+        "budget_hit": bool(stats["budget_hit"]),
+        "written": written,
+        "failed": failed,
+        "given_up": int(stats.get("given_up", 0)),
+        "consecutive_failed_runs": prev_runs + 1 if failed_run else 0,
+        "previous_pending": prev_pending,
+        "previous_given_up": prev_given_up,
+        "systemic_failure": systemic,
+    }
+    if error is not None:
+        row["error"] = error
+    try:
+        atomic_write_json(status_path, row)
     except Exception as e:  # pragma: no cover — best-effort receipt
         print(f"WARN: failed to write digest_status.json: {e}",
               file=sys.stderr)
@@ -342,6 +408,12 @@ def main(argv: list[str] | None = None) -> int:
     si.add_argument("--max-seconds", type=float, default=1500,
                     help="stop starting new sessions once this many "
                          "seconds have elapsed (default: 1500)")
+    si.add_argument("--since-days", type=float, default=60,
+                    help="only consider sessions modified in the last "
+                         "D days (default: 60)")
+    si.add_argument("--settle-minutes", type=float, default=60,
+                    help="skip sessions modified in the last M minutes, "
+                         "they are still in progress (default: 60)")
 
     st = sub.add_parser("status")
 

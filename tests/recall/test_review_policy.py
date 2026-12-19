@@ -381,3 +381,75 @@ class TestExpandedRerankTemporalPolicy:
     def test_expanded_rerank_exclude_drops_superseded(self):
         results = self._run_expanded_rerank("exclude")
         assert [r.document.path for r in results] == ["fresh"]
+
+
+# ---------- U5 (KTD9): brain beats imports on an equal score ----------
+
+def _src_qr(path: str, source: str, score: float, rerank: float | None = None,
+            **fm) -> QueryResult:
+    doc = Document(path=path, source=source, title=path, frontmatter=fm, body="", text="")
+    return QueryResult(document=doc, score=score, rerank_score=rerank)
+
+
+# The imports path sorts BEFORE the brain path, so a path-only tie-break
+# would put the imported copy first.
+_IMP = "/agent/imports/claude/projects/x/memory/foo.md"
+_BRN = "/agent/memory/semantic/lessons/foo.md"
+
+
+class TestBrainTieBreak:
+    def test_rank_key_prefers_brain_on_equal_score(self):
+        from recall.core import _rank_key
+        out = sorted([_src_qr(_IMP, "imports", 0.5), _src_qr(_BRN, "brain", 0.5)],
+                     key=_rank_key)
+        assert [r.document.source for r in out] == ["brain", "imports"]
+
+    def test_rank_key_prefers_brain_on_equal_rerank_score(self):
+        from recall.core import _rank_key
+        out = sorted([_src_qr(_IMP, "imports", 0.9, rerank=-1.0),
+                      _src_qr(_BRN, "brain", 0.1, rerank=-1.0)], key=_rank_key)
+        assert [r.document.source for r in out] == ["brain", "imports"]
+
+    def test_rank_key_score_still_wins_over_source(self):
+        from recall.core import _rank_key
+        out = sorted([_src_qr(_BRN, "brain", 0.4), _src_qr(_IMP, "imports", 0.5)],
+                     key=_rank_key)
+        assert [r.document.source for r in out] == ["imports", "brain"]
+
+    def test_temporal_key_prefers_brain_under_default_demote(self):
+        from recall.core import apply_temporal_policy
+        out = apply_temporal_policy(
+            [_src_qr(_IMP, "imports", 0.5), _src_qr(_BRN, "brain", 0.5)], "demote", 0.5)
+        assert [r.document.source for r in out] == ["brain", "imports"]
+
+    def test_temporal_key_superseded_still_sinks_before_source(self):
+        from recall.core import apply_temporal_policy
+        out = apply_temporal_policy(
+            [_src_qr(_BRN, "brain", 0.5, status="superseded"),
+             _src_qr(_IMP, "imports", 0.25)], "demote", 0.5)
+        # 0.5 * 0.5 = 0.25: equal score, superseded sinks first.
+        assert [r.document.source for r in out] == ["imports", "brain"]
+
+    def test_hybrid_query_with_default_policy_returns_brain_first(self, monkeypatch):
+        """End to end through `HybridRetriever.query` with the default
+        `superseded_policy="demote"`, the backend faked so no index or
+        embedder is touched."""
+        from recall import core
+        from recall import qdrant_backend as qb
+
+        per_coll = {
+            "imports": [_src_qr(_IMP, "imports", 0.5)],
+            "brain": [_src_qr(_BRN, "brain", 0.5)],
+        }
+        monkeypatch.setattr(qb, "query_hybrid",
+                            lambda _client, coll, *a, **kw: list(per_coll[coll]))
+        retriever = object.__new__(core.HybridRetriever)
+        retriever.__dict__.update(
+            _dense_model="d", _sparse_model="s", _reranker="none",
+            _reranker_model="m", _rerank_n=10, _needs_review_policy="demote",
+            _needs_review_penalty=0.5, _superseded_policy="demote",
+            _superseded_penalty=0.5, _mode="hybrid", _client=None, documents=[],
+            _collections={"brain", "imports"},
+        )
+        out = retriever.query("q", k=2)
+        assert [r.document.path for r in out] == [_BRN, _IMP]

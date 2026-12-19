@@ -58,6 +58,9 @@ PENDING_REVIEW.md
 memory/episodic/AGENT_LEARNINGS*.jsonl
 memory/episodic/**/AGENT_LEARNINGS*.jsonl
 memory/episodic/**/_imported.jsonl*
+# Digest failure ledger: machine-local retry state that names local
+# transcript paths.
+memory/episodic/**/_failed.jsonl*
 *.preCodexFix.bak
 runtime/logs/*.jsonl
 runtime/logs/injected/

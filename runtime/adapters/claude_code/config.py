@@ -41,6 +41,14 @@ _DEFAULT_BUDGETS: dict[str, int] = {
 
 _DEFAULT_TOOL_BUCKET = "retrieved"
 
+# Allowed values for the two policy keys, as `_coerce` "choice:" kinds. A
+# value outside the set falls through to the next layer like any other
+# malformed value, so a typo never silently switches a policy.
+INJECT_POLICIES = ("score", "rank")
+RERANK_POLICIES = ("off", "shape")
+INJECT_POLICY_KIND = "choice:" + ",".join(INJECT_POLICIES)
+RERANK_POLICY_KIND = "choice:" + ",".join(RERANK_POLICIES)
+
 _TOOL_BUCKET_OVERRIDES: dict[str, str] = {
     # User-driven hot edits go to scratchpad by default; users may pin.
     "Edit": "scratchpad",
@@ -71,6 +79,10 @@ class RuntimeConfig:
         auto_recall_daemon_socket = "$BRAIN_ROOT/runtime/recall.sock"
         auto_recall_min_rerank = -1.5  # unset/omitted, or "none" -> gate off
         auto_recall_dedup = true
+        auto_recall_inject_policy = "score"  # or "rank"
+        auto_recall_rank_top = 2
+        auto_recall_rank_ratio = 0.8
+        auto_recall_rerank_policy = "off"  # or "shape"
         [tool.recall.runtime.budget]
         claude_md = 4000
         hot = 2000
@@ -119,6 +131,19 @@ class RuntimeConfig:
     # Per-session dedup store kill switch (S2). True = don't re-inject a
     # doc whose content hasn't changed since it was last shown this session.
     auto_recall_dedup: bool = True
+    # U5 injection rule. "score" keeps the `auto_recall_min_score` gate as
+    # the only cut. "rank" injects the top `auto_recall_rank_top` docs in
+    # retriever order, plus one more only when its RRF `score` is at least
+    # `auto_recall_rank_ratio` times the top RRF score. `min_score` stays a
+    # floor under both; `min_rerank` stays the cross-encoder gate under both.
+    auto_recall_inject_policy: str = "score"
+    auto_recall_rank_top: int = 2
+    auto_recall_rank_ratio: float = 0.8
+    # U6 rerank request policy. "off": every daemon request says
+    # rerank=false. "shape": rerank=true only for short, question-shaped
+    # prompts (see auto_recall.is_rerank_shaped). The daemon still answers
+    # unranked when it was started without the reranker.
+    auto_recall_rerank_policy: str = "off"
     budgets: dict[str, int] = field(default_factory=lambda: dict(_DEFAULT_BUDGETS))
     tool_bucket_overrides: dict[str, str] = field(default_factory=lambda: dict(_TOOL_BUCKET_OVERRIDES))
     config_path: Path | None = None
@@ -263,6 +288,20 @@ class RuntimeConfig:
                 "auto_recall_min_rerank", "float_or_none", defaults.auto_recall_min_rerank
             ),
             auto_recall_dedup=scalar("auto_recall_dedup", "bool", defaults.auto_recall_dedup),
+            auto_recall_inject_policy=scalar(
+                "auto_recall_inject_policy", INJECT_POLICY_KIND,
+                defaults.auto_recall_inject_policy,
+            ),
+            auto_recall_rank_top=scalar(
+                "auto_recall_rank_top", "int", defaults.auto_recall_rank_top
+            ),
+            auto_recall_rank_ratio=scalar(
+                "auto_recall_rank_ratio", "float", defaults.auto_recall_rank_ratio
+            ),
+            auto_recall_rerank_policy=scalar(
+                "auto_recall_rerank_policy", RERANK_POLICY_KIND,
+                defaults.auto_recall_rerank_policy,
+            ),
             budgets=cls._merge_budgets(sections),
         )
 
@@ -403,6 +442,15 @@ def _coerce(value: object, kind: str) -> tuple[bool, object]:
             return False, None
     if kind == "str":
         return True, str(value)
+    if kind.startswith("choice:"):
+        # Case- and whitespace-insensitive pick from a fixed set. Non-strings
+        # (a TOML int or bool) never match.
+        if not isinstance(value, str):
+            return False, None
+        choice = value.strip().lower()
+        if choice in kind[len("choice:"):].split(","):
+            return True, choice
+        return False, None
     if kind == "path":
         # No failure mode: every TOML scalar stringifies, so the first
         # layer that sets a path key wins it outright.

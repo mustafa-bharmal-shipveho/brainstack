@@ -145,6 +145,11 @@ def handle_hook(event_name: str, *, config: RuntimeConfig | None = None) -> int:
         # Tolerant: unknown event names are noops, not errors. Future-proof.
         return 0
 
+    # Headless `claude -p` calls made by brainstack itself (digest provider)
+    # set this so the hook neither injects into them nor logs them.
+    if os.environ.get("BRAINSTACK_HEADLESS") == "1":
+        return 0
+
     config = config or RuntimeConfig.load()
     payload = _read_stdin_json()
     session_id = (
@@ -255,6 +260,10 @@ def _handle_auto_recall(payload: dict[str, Any], config: RuntimeConfig,
     budget_ms = min(config.auto_recall_daemon_budget_ms,
                     config.auto_recall_timeout_ms)
     brain_root = _brain_root()
+    # U6: always an explicit bool. `None` would hand the choice to whatever
+    # the daemon was started with, and the configured policy would decide
+    # nothing.
+    rerank = auto_recall.rerank_for_prompt(prompt, config.auto_recall_rerank_policy)
 
     # Build block under a hard timeout. CRITICAL: a `ThreadPoolExecutor`
     # spawns *non-daemon* workers, which keep the interpreter alive on
@@ -285,6 +294,7 @@ def _handle_auto_recall(payload: dict[str, Any], config: RuntimeConfig,
                 session_id=session_id,
                 socket_path=socket_path,
                 budget_ms=budget_ms,
+                rerank=rerank,
             )
             if response is None:
                 state["daemon_error"] = fail_reason or "unknown"
@@ -310,6 +320,9 @@ def _handle_auto_recall(payload: dict[str, Any], config: RuntimeConfig,
                 min_rerank=config.auto_recall_min_rerank,
                 dedup_store=dedup_store,
                 brain_root=brain_root,
+                inject_policy=config.auto_recall_inject_policy,
+                rank_top=config.auto_recall_rank_top,
+                rank_ratio=config.auto_recall_rank_ratio,
             )))
         except BaseException as exc:  # noqa: BLE001 — pass to main thread
             out_q.put(("error", exc))
@@ -502,8 +515,12 @@ def _daemon_query(
     session_id: str,
     socket_path: "Path",
     budget_ms: int,
+    rerank: bool = False,
 ) -> "tuple[dict | None, str | None]":
     """Query the warm recall daemon over its Unix socket.
+
+    `rerank` is sent as an explicit bool on every request (U6). A daemon
+    started without the reranker answers `rerank=True` unranked.
 
     Returns `(response, None)` on success or `(None, reason)` on failure,
     where `reason` is one of the `recall.daemon_client.DaemonUnavailable`
@@ -529,6 +546,7 @@ def _daemon_query(
         response = daemon_client.query(
             prompt, k=k, socket_path=socket_path,
             budget_ms=budget_ms, session_id=session_id,
+            rerank=bool(rerank),
         )
     except (NotImplementedError, AttributeError, ImportError) as exc:
         # The client exists but cannot perform the call — an unfinished or

@@ -598,7 +598,11 @@ class TestErrorHandling:
             def invoke(self, system, prompt, **kw):
                 self.n += 1
                 if self.n == 2:
-                    raise LLMError("simulated middle-session error")
+                    # A content failure (this session's reply had no
+                    # usable digest). A systemic failure (CLI exit,
+                    # timeout) stops the run by design; see
+                    # tests/test_digest_candidates.py::TestSystemicFailures.
+                    raise LLMError("schema validation failed after retry")
                 payload = {"title": f"ok-{self.n}",
                            "domain_tags": [], "what_user_did": "x",
                            "what_was_learned": "y", "decisions": [],

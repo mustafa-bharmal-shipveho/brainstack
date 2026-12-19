@@ -128,10 +128,15 @@ def _claude_session(tmp_path: Path, sid: str) -> Path:
 
 
 def _make_pending_sessions(projects_root: Path, n: int) -> None:
+    """`n` pending sessions, backdated two hours so they sit outside
+    `digest_cli incremental`'s 60-minute settle window (a session
+    modified that recently is treated as still in progress)."""
     d = projects_root / "p"
     d.mkdir(parents=True, exist_ok=True)
+    old = time.time() - 2 * 3600
     for i in range(n):
-        _claude_session(d, f"sess-{i}")
+        path = _claude_session(d, f"sess-{i}")
+        os.utime(path, (old, old))
 
 
 # ---------------------------------------------------------------------------

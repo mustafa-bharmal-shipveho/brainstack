@@ -734,7 +734,11 @@ class RecallDaemon:
         rerank = req.get("rerank")
         if rerank is not None and not isinstance(rerank, bool):
             return _error("bad_request", "'rerank' must be a boolean or null")
-        effective_rerank = self.rerank if rerank is None else rerank
+        # The request may turn reranking OFF, but it can only turn it ON when
+        # the cross-encoder is resident (`--rerank`). A daemon started without
+        # it answers `rerank=True` unranked and says `reranked: false`, rather
+        # than cold-loading a model inside the hook's latency budget (U6).
+        effective_rerank = self.rerank if rerank is None else (rerank and self.rerank)
 
         source_filter = req.get("source")
         type_filter = req.get("type")
